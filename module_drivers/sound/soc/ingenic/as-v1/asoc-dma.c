@@ -34,7 +34,6 @@
 #include <linux/delay.h>
 #include "asoc-dma.h"
 #include "asoc-aic.h"
-#include "assert.h"
 
 #ifndef CONFIG_SND_X1600_AIC_IF_SEND_INVALID_DATA
 #define SEND_INVALID_DATA 0
@@ -53,6 +52,9 @@
 #endif
 
 static int aic_if_send_invalid_data = SEND_INVALID_DATA;
+#ifdef CONFIG_HIBY_R1_AUDIO_MODULE
+module_param(aic_if_send_invalid_data, int, 0444);
+#endif
 static int aic_if_send_invalid_data_everytime = SEND_INVALID_DATA_EVERYTIME;
 static int aic_send_invalid_data_time_ms =
 	CONFIG_SND_X1600_AIC_SEND_INVALID_DATA_TIME_MS;
@@ -97,7 +99,8 @@ static inline void *pcm_alloc_coherent(struct device *dev, int size)
 	dma_addr_t dma_handle;
 	void *mem = dma_alloc_coherent(dev, size, &dma_handle, GFP_KERNEL);
 
-	assert(mem);
+	if (!mem)
+		return NULL;
 
 	return (void *)CKSEG0ADDR(mem);
 }
@@ -176,7 +179,7 @@ ingenic_pcm_invalid_data_cyclic(struct ingenic_pcm_runtime_data *prtd,
 	return 0;
 }
 
-static void ingenic_pcm_adapt_sequence(struct snd_soc_component *component,
+static int ingenic_pcm_adapt_sequence(struct snd_soc_component *component,
 				       struct snd_pcm_substream *substream,
 				       struct snd_pcm_hw_params *params)
 {
@@ -187,10 +190,12 @@ static void ingenic_pcm_adapt_sequence(struct snd_soc_component *component,
 	int period_size = params_period_size(params);
 
 	if (!aic_if_send_invalid_data)
-		return;
+		return 0;
 
-	aic_clk_ctrl(aic, true);
 	dma_buf = pcm_alloc_coherent(aic, period_size);
+	if (!dma_buf)
+		return -ENOMEM;
+	aic_clk_ctrl(aic, true);
 	memset(dma_buf, 0, period_size);
 	/*
 	 * Written through the cached alias: out to memory before the DMA reads
@@ -216,6 +221,7 @@ static void ingenic_pcm_adapt_sequence(struct snd_soc_component *component,
 		aic_if_send_invalid_data = 0;
 
 	__aic_enable(aic);
+	return 0;
 }
 
 /*
@@ -547,7 +553,7 @@ static int ingenic_pcm_hw_params(struct snd_soc_component *component,
 
 	if ((substream->stream == SNDRV_PCM_STREAM_PLAYBACK) &&
 	    SEND_INVALID_DATA) {
-		ingenic_pcm_adapt_sequence(component, pcm_substream, params);
+		return ingenic_pcm_adapt_sequence(component, pcm_substream, params);
 	}
 	return 0;
 }
@@ -1012,6 +1018,12 @@ err_free:
 }
 
 static struct snd_soc_component_driver ingenic_pcm_platform_component = {
+#ifdef CONFIG_HIBY_R1_AUDIO_MODULE
+	/* The card and component share soc_aic. A probe reference would
+	 * keep the module pinned until its own exit handler runs.
+	 */
+	.module_get_upon_open = 1,
+#endif
 	.open = ingenic_pcm_open,
 	.close = ingenic_pcm_close,
 	.hw_params = ingenic_pcm_hw_params,
@@ -1023,8 +1035,9 @@ static struct snd_soc_component_driver ingenic_pcm_platform_component = {
 	.pcm_free = ingenic_pcm_free,
 };
 
-static void ingenic_pcm_release_dma_channel(struct ingenic_dma_pcm *ingenic_pcm)
+static void ingenic_pcm_release_dma_channel(void *data)
 {
+	struct ingenic_dma_pcm *ingenic_pcm = data;
 	int i;
 
 	for (i = SNDRV_PCM_STREAM_PLAYBACK; i <= SNDRV_PCM_STREAM_CAPTURE;
@@ -1051,6 +1064,11 @@ int ingenic_dma_pcm_register(struct device *dev,
 		devm_kzalloc(dev, sizeof(struct ingenic_dma_pcm), GFP_KERNEL);
 	if (!ingenic_pcm)
 		return -ENOMEM;
+
+	/* Release channels after the devm-managed component is gone. */
+	ret = devm_add_action_or_reset(dev, ingenic_pcm_release_dma_channel, ingenic_pcm);
+	if (ret)
+		return ret;
 
 	if (config && config->pcm_hardware)
 		ingenic_pcm->hardware = config->pcm_hardware;
@@ -1084,7 +1102,6 @@ int ingenic_dma_pcm_register(struct device *dev,
 
 	ret = devm_snd_soc_register_component(dev, &ingenic_pcm->dai, NULL, 0);
 	if (ret) {
-		ingenic_pcm_release_dma_channel(ingenic_pcm);
 		dev_err(dev, "Failed to register platfrom\n");
 		return ret;
 	}
@@ -1095,8 +1112,7 @@ EXPORT_SYMBOL_GPL(ingenic_dma_pcm_register);
 
 void ingenic_dma_pcm_unregister(struct ingenic_dma_pcm *ingenic_pcm)
 {
-	ingenic_pcm_release_dma_channel(ingenic_pcm);
-	kfree(ingenic_pcm);
+	/* Legacy callers pass NULL. The component and channels are devm-managed. */
 }
 EXPORT_SYMBOL_GPL(ingenic_dma_pcm_unregister);
 

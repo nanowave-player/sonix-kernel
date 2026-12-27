@@ -96,6 +96,13 @@ struct earpods_key {
 	earpods_process_t process;
 };
 
+#ifdef MODULE
+static ushort sea_play_pause_max = 80;
+static ushort sea_volume_up_min = 80;
+module_param(sea_play_pause_max, ushort, 0444);
+module_param(sea_volume_up_min, ushort, 0444);
+#endif
+
 struct earpods_adc {
 	struct device *dev;
 	struct input_dev *input;
@@ -380,7 +387,68 @@ static ssize_t raw_events_store(struct device *dev, struct device_attribute *att
 }
 static DEVICE_ATTR_RW(raw_events);
 
+/* Atomic live calibration. Module parameters remain the boot defaults.
+ * Write min/max pairs in mV for centre, volume up, volume down.
+ * A centre-only device takes just one pair. Upper limits are exclusive.
+ */
+static ssize_t thresholds_mv_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct earpods_adc *ea = dev_get_drvdata(dev);
+	int i, len = 0;
+
+	mutex_lock(&ea->lock);
+	for (i = 0; i < ea->nkeys; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%d %d%c",
+				 ea->keys[i].min, ea->keys[i].max,
+				 i + 1 == ea->nkeys ? '\n' : ' ');
+	mutex_unlock(&ea->lock);
+	return len;
+}
+
+static ssize_t thresholds_mv_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct earpods_adc *ea = dev_get_drvdata(dev);
+	u16 limits[2 * ARRAY_SIZE(ea->keys)];
+	char input[64], *cursor = input, *word;
+	int i, n = 0;
+
+	if (count >= sizeof(input) || memchr(buf, '\0', count))
+		return -EINVAL;
+	memcpy(input, buf, count);
+	input[count] = '\0';
+	while ((word = strsep(&cursor, " \t\r\n"))) {
+		if (!*word)
+			continue;
+		if (n >= 2 * ea->nkeys || kstrtou16(word, 10, &limits[n]))
+			return -EINVAL;
+		n++;
+	}
+	if (n != 2 * ea->nkeys)
+		return -EINVAL;
+	for (i = 0; i < n; i += 2) {
+		if (limits[i] >= limits[i + 1] || (i && limits[i] < limits[i - 1]))
+			return -EINVAL;
+	}
+
+	mutex_lock(&ea->lock);
+	/* Never turn a held key into another key or discard pending clicks. */
+	if (ea->active >= 0 || ea->cand >= 0 || ea->keys[0].presses) {
+		mutex_unlock(&ea->lock);
+		return -EBUSY;
+	}
+	for (i = 0; i < ea->nkeys; i++) {
+		ea->keys[i].min = limits[2 * i];
+		ea->keys[i].max = limits[2 * i + 1];
+	}
+	mutex_unlock(&ea->lock);
+	return count;
+}
+
+static DEVICE_ATTR_RW(thresholds_mv);
+
 static struct attribute *earpods_adc_attrs[] = {
+	&dev_attr_thresholds_mv.attr,
 	&dev_attr_earpods_adc_sw.attr,
 	&dev_attr_raw_events.attr,
 	NULL,
@@ -497,6 +565,14 @@ static int earpods_adc_probe(struct platform_device *pdev)
 		key->max = range[1];
 		key->code = KEY_VOLUMEDOWN;
 		key->process = earpods_volume_key_process;
+#ifdef MODULE
+		if (sea_play_pause_max <= ea->keys[0].min ||
+		    sea_play_pause_max > sea_volume_up_min ||
+		    sea_volume_up_min >= ea->keys[1].max)
+			return -EINVAL;
+		ea->keys[0].max = sea_play_pause_max;
+		ea->keys[1].min = sea_volume_up_min;
+#endif
 		ea->nkeys = 3;
 		input_set_capability(input, EV_KEY, KEY_VOLUMEDOWN);
 		input_set_capability(input, EV_KEY, KEY_VOLUMEUP);

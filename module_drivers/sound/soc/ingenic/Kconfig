@@ -428,3 +428,10 @@ config SND_ASOC_INGENIC_PLAYBACK_DUMMY_TIMES
 source "module_drivers/sound/soc/ingenic/ecodec/Kconfig"
 
 endif
+
+config HIBY_R1_AUDIO_MODULE
+	bool "Build the R1 audio stack as soc_aic.ko"
+	depends on SND_ASOC_INGENIC_HIBY_R1 && MODULES
+	help
+	  Bundle the AIC, PCM, I2S and R1 card drivers so their callbacks
+	  have the same lifetime. The CS43131 codec stays built in.

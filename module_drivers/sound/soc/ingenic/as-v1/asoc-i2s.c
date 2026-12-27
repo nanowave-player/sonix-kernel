@@ -564,6 +564,12 @@ static const struct attribute_group dump_attr_group = {
 #endif
 
 static const struct snd_soc_component_driver ingenic_i2s_component = {
+#ifdef CONFIG_HIBY_R1_AUDIO_MODULE
+	/* The card and component share soc_aic. A probe reference would
+	 * keep the module pinned until its own exit handler runs.
+	 */
+	.module_get_upon_open = 1,
+#endif
 	.name       = "aic-i2s",
 };
 
@@ -697,7 +703,10 @@ static const struct of_device_id i2s_dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, i2s_dt_match);
 
-static struct platform_driver ingenic_i2s_plat_driver = {
+#ifndef CONFIG_HIBY_R1_AUDIO_MODULE
+static
+#endif
+struct platform_driver ingenic_i2s_plat_driver = {
 	.probe  = ingenic_i2s_platfrom_probe,
 	.driver = {
 		.name = "asoc-aic-i2s",
@@ -709,7 +718,9 @@ static struct platform_driver ingenic_i2s_plat_driver = {
 	.resume = ingenic_i2s_resume,
 #endif
 };
+#ifndef CONFIG_HIBY_R1_AUDIO_MODULE
 module_platform_driver(ingenic_i2s_plat_driver);
+#endif
 
 MODULE_AUTHOR("cli <chen.li@ingenic.com>");
 MODULE_DESCRIPTION("INGENIC AIC I2S SoC Interface");

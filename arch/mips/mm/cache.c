@@ -77,6 +77,9 @@ struct bcache_ops *bcops = &no_sc_ops;
 
 /* DMA cache operations. */
 void (*_dma_cache_wback_inv)(unsigned long start, unsigned long size);
+#ifdef CONFIG_HIBY_R1_AUDIO_MODULE
+EXPORT_SYMBOL_GPL(_dma_cache_wback_inv);
+#endif
 void (*_dma_cache_wback)(unsigned long start, unsigned long size);
 void (*_dma_cache_inv)(unsigned long start, unsigned long size);
 

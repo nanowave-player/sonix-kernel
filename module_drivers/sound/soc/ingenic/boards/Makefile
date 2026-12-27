@@ -29,7 +29,9 @@ snd_x2600e_halley-y := x2660_halley.o
 obj-$(CONFIG_SND_ASOC_INGENIC_X2600E_HALLEY) += snd_x2600e_halley.o
 
 snd_hiby_r1-y := hiby_r1.o
+ifndef CONFIG_HIBY_R1_AUDIO_MODULE
 obj-$(CONFIG_SND_ASOC_INGENIC_HIBY_R1) += snd_hiby_r1.o
+endif
 
 snd_hiby_r3proii-y := hiby_r3proii.o
 obj-$(CONFIG_SND_ASOC_INGENIC_HIBY_R3PROII) += hiby_hbc3000.o hiby_cs43198_dual.o snd_hiby_r3proii.o

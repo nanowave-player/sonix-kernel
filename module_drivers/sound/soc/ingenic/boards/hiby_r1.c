@@ -654,7 +654,30 @@ static struct platform_driver hiby_r1_driver = {
 		.pm = &snd_soc_pm_ops,
 	},
 };
+#ifdef CONFIG_HIBY_R1_AUDIO_MODULE
+extern struct platform_driver ingenic_asoc_aic_driver;
+extern struct platform_driver ingenic_i2s_plat_driver;
+
+static struct platform_driver * const r1_drivers[] = {
+	&ingenic_asoc_aic_driver,
+	&ingenic_i2s_plat_driver,
+	&hiby_r1_driver,
+};
+
+static int __init r1_audio_init(void)
+{
+	return platform_register_drivers(r1_drivers, ARRAY_SIZE(r1_drivers));
+}
+module_init(r1_audio_init);
+
+static void __exit r1_audio_exit(void)
+{
+	platform_unregister_drivers(r1_drivers, ARRAY_SIZE(r1_drivers));
+}
+module_exit(r1_audio_exit);
+#else
 module_platform_driver(hiby_r1_driver);
+#endif
 
 MODULE_DESCRIPTION("HiBy R1 sound card (X1600 I2S + CS43131)");
 MODULE_LICENSE("GPL");

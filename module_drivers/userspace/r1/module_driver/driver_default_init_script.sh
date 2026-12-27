@@ -5,7 +5,8 @@
 # /etc/init.d/S11module_driver_default runs it from /module_driver/. On the
 # stock firmware every driver was a HiBy module, configured by the parameters
 # of its own script. Here they are built into the kernel and configured by the
-# device tree (hiby_r1.dts), so only the radio is left: the R1 has a BCM or an AIC
+# device tree (hiby_r1.dts), except for optional soc_aic and sa_earpods_adc modules.
+# The R1 has a BCM or an AIC
 # chip, and r1_wireless_select.sh loads the modules of the one it has. First,
 # charger_setup.sh applies the player's charge limit flag to the PMIC.
 #
@@ -42,4 +43,9 @@
 cd "$(dirname "$0")" || exit 1
 
 sh charger_setup.sh
+for module in soc_aic sa_earpods_adc; do
+	if [ -f "$module.ko" ]; then
+		insmod "./$module.ko" || exit 1
+	fi
+done
 sh r1_wireless_select.sh

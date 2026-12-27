@@ -202,6 +202,33 @@ static irqreturn_t ingenic_aic_irq_handler(int irq, void *dev_id)
 	return IRQ_NONE;
 }
 
+static void ingenic_aic_remove(struct platform_device *pdev)
+{
+	struct ingenic_aic *ingenic_aic = platform_get_drvdata(pdev);
+	int i;
+
+	if (!ingenic_aic)
+		return;
+
+	for (i = 0; i < ingenic_aic->subdevs; i++)
+		if (ingenic_aic->psubdev[i])
+			of_platform_device_destroy(&ingenic_aic->psubdev[i]->dev, NULL);
+
+	platform_set_drvdata(pdev, NULL);
+
+	for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
+		if ((ingenic_aic->priv[i].clk_mode == AIC_CLOCK_GATE &&
+		     ingenic_aic->priv[i].is_bus_clk) ||
+		    ingenic_aic->priv[i].clk_mode == AIC_CLOCK_CE) {
+			struct clk *clk = devm_clk_get(
+				&pdev->dev, ingenic_aic->priv[i].clk_name);
+			if (IS_ERR(clk))
+				continue;
+			clk_disable_unprepare(clk);
+		}
+	}
+}
+
 static int ingenic_aic_probe(struct platform_device *pdev)
 {
 	struct ingenic_aic *ingenic_aic;
@@ -309,6 +336,7 @@ static int ingenic_aic_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, (void *)ingenic_aic);
 
+	i = 0;
 	for_each_child_of_node(pdev->dev.of_node, subdev_node)
 		ingenic_aic->psubdev[i++] = of_platform_device_create(
 			subdev_node, NULL, &pdev->dev);
@@ -316,55 +344,12 @@ static int ingenic_aic_probe(struct platform_device *pdev)
 	ret = ingenic_dma_pcm_register(&pdev->dev, NULL,
 				       ingenic_aic->ingenic_pcm);
 	if (ret) {
-		int i;
-
-		for (i = 0; i < ingenic_aic->subdevs; i++)
-			platform_device_unregister(ingenic_aic->psubdev[i]);
-
-		for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
-			if (ingenic_aic->priv[i].clk_mode == AIC_CLOCK_GATE ||
-			    ingenic_aic->priv[i].clk_mode == AIC_CLOCK_CE) {
-				struct clk *clk = devm_clk_get(
-					&pdev->dev,
-					ingenic_aic->priv[i].clk_name);
-				if (IS_ERR(clk))
-					return PTR_ERR(clk);
-				clk_disable_unprepare(clk);
-			}
-		}
-
+		ingenic_aic_remove(pdev);
 		return ret;
 	}
 
 	dev_info(&pdev->dev, "Aic core probe success\n");
 	return 0;
-}
-
-static void ingenic_aic_remove(struct platform_device *pdev)
-{
-	struct ingenic_aic *ingenic_aic = platform_get_drvdata(pdev);
-	int i;
-
-	ingenic_dma_pcm_unregister(ingenic_aic->ingenic_pcm);
-
-	if (!ingenic_aic)
-		return;
-
-	for (i = 0; i < ingenic_aic->subdevs; i++)
-		platform_device_unregister(ingenic_aic->psubdev[i]);
-
-	platform_set_drvdata(pdev, NULL);
-
-	for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
-		if (ingenic_aic->priv[i].clk_mode == AIC_CLOCK_GATE ||
-		    ingenic_aic->priv[i].clk_mode == AIC_CLOCK_CE) {
-			struct clk *clk = devm_clk_get(
-				&pdev->dev, ingenic_aic->priv[i].clk_name);
-			if (IS_ERR(clk))
-				continue;
-			clk_disable_unprepare(clk);
-		}
-	}
 }
 
 #ifdef CONFIG_PM
@@ -454,7 +439,10 @@ static const struct of_device_id aic_dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, aic_dt_match);
 
-static struct platform_driver ingenic_asoc_aic_driver = {
+#ifndef CONFIG_HIBY_R1_AUDIO_MODULE
+static
+#endif
+struct platform_driver ingenic_asoc_aic_driver = {
 	.driver = {
 		.name   = "asoc-aic",
 		.owner  = THIS_MODULE,
@@ -467,7 +455,9 @@ static struct platform_driver ingenic_asoc_aic_driver = {
 	.resume = ingenic_aic_resume,
 #endif
 };
+#ifndef CONFIG_HIBY_R1_AUDIO_MODULE
 module_platform_driver(ingenic_asoc_aic_driver);
+#endif
 
 MODULE_DESCRIPTION("INGENIC ASOC AIC core driver");
 MODULE_AUTHOR("cli<chen.li@ingenic.com>");
