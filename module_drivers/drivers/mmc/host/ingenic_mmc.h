@@ -116,6 +116,7 @@ struct ingenic_mmc_host {
 	struct device               *dev;
 	struct clk                  *clk_cgu;
 	struct clk                  *clk_gate;
+	bool                        base_clock_off;
 	struct mmc_request          *mrq;
 	struct mmc_command          *cmd;
 	struct mmc_data             *data;

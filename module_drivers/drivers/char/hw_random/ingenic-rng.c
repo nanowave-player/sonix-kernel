@@ -28,6 +28,7 @@
 #include <linux/err.h>
 #include <linux/clk.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/hw_random.h>
 #include <linux/platform_device.h>
 #include <irq.h>
@@ -134,7 +135,18 @@ static int ingenic_trng_read(struct hwrng *rng, void *buf, size_t max,
 	u32 *data = buf;
 	int ret;
 
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1)) {
+		ret = clk_enable(trng->clk_gate);
+		if (ret)
+			return ret;
+	}
 	ingenic_trng_enable(rng);
+
+	/* After gating, allow the first word to become ready. Nonblocking
+	 * callers still get the immediate status test below.
+	 */
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1) && wait)
+		readl_poll_timeout(trng->base + TRNG_STATUS, val, val & 1, 10, 1000);
 
 	/* data ready? */
 	if (readl(trng->base + TRNG_STATUS) & 1) {
@@ -156,6 +168,8 @@ static int ingenic_trng_read(struct hwrng *rng, void *buf, size_t max,
 	}
 
 	ingenic_trng_disable(rng);
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1))
+		clk_disable(trng->clk_gate);
 
 	return ret;
 }
@@ -181,6 +195,19 @@ static int ingenic_trng_probe(struct platform_device *pdev)
 	if (trng->irq < 0) {
 		dev_err(&pdev->dev, "Cannot get %d  IORESOURCE_IRQ\n", trng->irq);
 		return  -ENOENT;
+	}
+
+	/* On the R1 only read() needs the clock. It already starts and
+	 * stops the generator around every request.
+	 */
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1)) {
+		trng->clk_gate = devm_clk_get_prepared(&pdev->dev, "gate_dtrng");
+		if (IS_ERR(trng->clk_gate))
+			return PTR_ERR(trng->clk_gate);
+		trng->rng.name = pdev->name;
+		trng->rng.read = ingenic_trng_read;
+		platform_set_drvdata(pdev, trng);
+		return hwrng_register(&trng->rng);
 	}
 
 	trng->clk_gate = devm_clk_get(&pdev->dev, "gate_dtrng");
@@ -230,6 +257,8 @@ static void ingenic_trng_remove(struct platform_device *pdev)
 	unsigned int trng_cfg;
 
 	hwrng_unregister(&trng->rng);
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1))
+		return;
 
 	trng_cfg = readl(trng->base + TRNG_CFG);
 	trng_cfg &= ~(1 << 0);
@@ -243,6 +272,9 @@ static int ingenic_trng_suspend(struct device *dev)
 {
 	struct ingenic_trng *trng = dev_get_drvdata(dev);
 
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1))
+		return 0;
+
 	clk_disable_unprepare(trng->clk_gate);
 
 	return 0;
@@ -251,6 +283,9 @@ static int ingenic_trng_suspend(struct device *dev)
 static int ingenic_trng_resume(struct device *dev)
 {
 	struct ingenic_trng *trng = dev_get_drvdata(dev);
+
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1))
+		return 0;
 
 	return clk_prepare_enable(trng->clk_gate);
 }

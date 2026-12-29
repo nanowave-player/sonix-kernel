@@ -1392,7 +1392,28 @@ static struct console serial_ingenic_console = {
 #define INGENIC_CONSOLE NULL
 #endif
 
+/* UART0 is the R1 Bluetooth transport. Keep the console clock pinned. */
+static bool ingenic_bt_uart(struct uart_port *port)
+{
+	return IS_ENABLED(CONFIG_DT_HIBY_R1) && !port->line;
+}
+
+static void serial_ingenic_port_pm(struct uart_port *port, unsigned int state,
+				   unsigned int old)
+{
+	struct uart_ingenic_port *up = container_of(port, struct uart_ingenic_port, port);
+
+	if (!ingenic_bt_uart(port))
+		return;
+
+	if (state == UART_PM_STATE_ON)
+		clk_prepare_enable(up->clk);
+	else if (old == UART_PM_STATE_ON)
+		clk_disable_unprepare(up->clk);
+}
+
 struct uart_ops serial_ingenic_pops = {
+	.pm = serial_ingenic_port_pm,
 	.tx_empty = serial_ingenic_tx_empty, //TX Buffer empty
 	.set_mctrl = serial_ingenic_set_mctrl, //set Modem control
 	.get_mctrl = serial_ingenic_get_mctrl, //get Modem control
@@ -1465,6 +1486,11 @@ static ssize_t port_show_regs(struct file *file, char __user *user_buf,
 	if (!buf)
 		return 0;
 
+	ret = clk_prepare_enable(up->clk);
+	if (ret) {
+		kfree(buf);
+		return ret;
+	}
 	spin_lock_irqsave(&up->port.lock, flags);
 
 	lcr = serial_in(up, UART_LCR);
@@ -1504,6 +1530,7 @@ static ssize_t port_show_regs(struct file *file, char __user *user_buf,
 
 	spin_unlock_irqrestore(&up->port.lock, flags);
 
+	clk_disable_unprepare(up->clk);
 	ret = simple_read_from_buffer(user_buf, count, ppos, buf, len);
 	kfree(buf);
 #undef REGS_BUFSIZE
@@ -1635,6 +1662,9 @@ static int serial_ingenic_probe(struct platform_device *pdev)
 
 	serial_ingenic_ports[pdev->id] = up;
 	uart_add_one_port(&serial_ingenic_reg, &up->port);
+	/* Serial core now owns a reference whenever the port is active. */
+	if (ingenic_bt_uart(&up->port))
+		clk_disable_unprepare(up->clk);
 
 	platform_set_drvdata(pdev, up);
 
@@ -1662,7 +1692,7 @@ static void serial_ingenic_remove(struct platform_device *pdev)
 
 	uart_remove_one_port(&serial_ingenic_reg, &up->port);
 
-	if (up->clk)
+	if (up->clk && !ingenic_bt_uart(&up->port))
 		clk_disable_unprepare(up->clk);
 }
 

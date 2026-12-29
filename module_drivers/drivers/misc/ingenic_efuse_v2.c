@@ -97,6 +97,7 @@ struct board_gpio {
 };
 
 struct jz_efuse {
+	struct clk *gate;
 	struct device *dev;
 	struct miscdevice mdev;
 	struct mutex lock;
@@ -186,6 +187,8 @@ int jz_efuse_read(struct seg_info *info, uint8_t *buf)
 		"segment name: %s\nsegment addr: 0x%02x\nbyte num: %d\nbit num: %d\n",
 		info->seg_name, info->offset_address, byte_len, info->bit_num);
 
+	if (clk_enable(efuse->gate))
+		return -EIO;
 	otp_r(info->offset_address, byte_len);
 
 	dev_dbg(efuse->dev, "efuse read data:\n");
@@ -196,6 +199,7 @@ int jz_efuse_read(struct seg_info *info, uint8_t *buf)
 
 	/* clear read done status */
 	efuse_writel(0, EFUSE_STATE);
+	clk_disable(efuse->gate);
 
 	return 0;
 }
@@ -316,7 +320,12 @@ static long efuse_user_read(void __user *uarg)
 		return -1;
 
 	mutex_lock(&efuse->lock);
+	if (clk_enable(efuse->gate)) {
+		mutex_unlock(&efuse->lock);
+		return -EIO;
+	}
 	efuse_read_bytes(user_segments[id].start, user_segments[id].size, buf);
+	clk_disable(efuse->gate);
 	mutex_unlock(&efuse->lock);
 
 	return copy_to_user(rw.buf, buf + rw.offset, rw.bytes) ? -1 : 0;
@@ -367,7 +376,7 @@ static struct file_operations efuse_misc_fops = {
 static int set_efuse_timing(struct device *dev)
 {
 	struct clk *h2clk;
-	struct clk *devclk;
+	int ret;
 	unsigned long rate;
 	uint32_t val, ns;
 	int i, rd_strobe, wr_strobe;
@@ -379,13 +388,6 @@ static int set_efuse_timing(struct device *dev)
 		dev_err(efuse->dev, "get h2clk rate fail!\n");
 		return -1;
 	}
-
-	devclk = devm_clk_get(dev, "gate_efuse");
-	if (IS_ERR(devclk)) {
-		dev_err(efuse->dev, "get efuse clk rate fail!\n");
-		return -1;
-	}
-	clk_prepare_enable(devclk);
 
 	rate = clk_get_rate(h2clk);
 	ns = 1000000000 / rate;
@@ -435,9 +437,11 @@ static int set_efuse_timing(struct device *dev)
 	/*set configer register*/
 	val = rd_adj << EFUSE_CFG_RD_ADJ | rd_strobe << EFUSE_CFG_RD_STROBE;
 	val |= wr_adj << EFUSE_CFG_WR_ADJ | wr_strobe;
+	ret = clk_enable(efuse->gate);
+	if (ret)
+		return ret;
 	efuse_writel(val, EFUSE_CFG);
-
-	clk_put(h2clk);
+	clk_disable(efuse->gate);
 
 	return 0;
 }
@@ -452,7 +456,8 @@ static int show_segment(uint32_t seg_id, char *buf)
 	info = seg_info_array[seg_id];
 	last = (char *)val + info.bit_num / 8 - 1;
 
-	jz_efuse_read(&info, val);
+	if (jz_efuse_read(&info, val))
+		return -EIO;
 	for (i = 0; i < info.bit_num / 8; i++)
 		ret += snprintf(buf + (i * 2), 3, "%02x",
 				*((uint8_t *)last - i));
@@ -580,7 +585,10 @@ static void store_segment(uint32_t seg_id, const char *buf, int len)
 			printk("%02x\n", val[i]);
 		}
 
-		jz_efuse_write(&info, val);
+		if (!clk_enable(efuse->gate)) {
+			jz_efuse_write(&info, val);
+			clk_disable(efuse->gate);
+		}
 	} else {
 		printk("%s segment size is %d bits!\n", info.seg_name,
 		       info.bit_num);
@@ -720,7 +728,10 @@ static int efuse_proc_show_segment(struct seq_file *m, uint32_t seg_id,
 	int i;
 
 	mutex_lock(&efuse->lock);
-	jz_efuse_read(&seg, val);
+	if (jz_efuse_read(&seg, val)) {
+		mutex_unlock(&efuse->lock);
+		return -EIO;
+	}
 	mutex_unlock(&efuse->lock);
 
 	seq_printf(m, "%s: ", name);
@@ -805,14 +816,14 @@ static int jz_efuse_probe(struct platform_device *pdev)
 	if (IS_ERR_OR_NULL(res)) {
 		dev_err(&pdev->dev, "get efuse resource failed!\n");
 		ret = -ENXIO;
-		goto err_free_efuse;
+		return ret;
 	}
 
 	efuse->iomem = devm_ioremap(&pdev->dev, res->start, resource_size(res));
 	if (IS_ERR_OR_NULL(efuse->iomem)) {
 		dev_err(&pdev->dev, "efuse ioremap failed!\n");
 		ret = -EBUSY;
-		goto err_free_efuse;
+		return ret;
 	}
 
 	efuse->dev = &pdev->dev;
@@ -820,48 +831,59 @@ static int jz_efuse_probe(struct platform_device *pdev)
 	efuse->mdev.name = EFUSE_MISC_NAME;
 	efuse->mdev.fops = &efuse_misc_fops;
 
+	/* Set up the gate and timings before publishing the misc device.
+	 * Keep the original permanent reference for writable configurations.
+	 */
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1) && !IS_ENABLED(CONFIG_INGENIC_EFUSE_V2_WRITABLE))
+		efuse->gate = devm_clk_get_prepared(efuse->dev, "gate_efuse");
+	else
+		efuse->gate = devm_clk_get_enabled(efuse->dev, "gate_efuse");
+	if (IS_ERR(efuse->gate)) {
+		ret = PTR_ERR(efuse->gate);
+		return ret;
+	}
+
+	ret = set_efuse_timing(efuse->dev);
+	if (ret) {
+		dev_err(efuse->dev, "efuse timing setting failed!\n");
+		ret = -EINVAL;
+		return ret;
+	}
+
 	ret = misc_register(&efuse->mdev);
 	if (ret < 0) {
 		dev_err(efuse->dev, "efuse misc_register failed\n");
 		ret = -EINVAL;
-		goto err_free_efuse_io;
+		return ret;
 	}
 	platform_set_drvdata(pdev, efuse);
 #ifdef CONFIG_INGENIC_EFUSE_V2_WRITABLE
 	ret = of_avd_efuse(efuse->dev);
-	if (ret < 0)
-		goto err_free_efuse_io;
+	if (ret < 0) {
+		misc_deregister(&efuse->mdev);
+		return ret;
+	}
 
 	dev_info(efuse->dev, "setup vddq_protect_timer!\n");
 	timer_setup(&efuse->vddq_protect_timer, efuse_vddq_set_timer, 0);
 	add_timer(&efuse->vddq_protect_timer);
 
 #endif
-	ret = set_efuse_timing(efuse->dev);
-	if (ret) {
-		dev_err(efuse->dev, "efuse timing setting failed!\n");
-		ret = -EINVAL;
-		goto err_free_efuse_io;
-	}
-
 	ret = sysfs_create_group(&pdev->dev.kobj, &efuse_rw_attr_group);
 	if (ret) {
+		misc_deregister(&efuse->mdev);
+#ifdef CONFIG_INGENIC_EFUSE_V2_WRITABLE
+		timer_delete_sync(&efuse->vddq_protect_timer);
+#endif
 		dev_err(efuse->dev, "device create sysfs group failed\n");
 		ret = -EINVAL;
-		goto err_free_efuse_io;
+		return ret;
 	}
 
 	efuse_proc_create();
 
 	dev_info(efuse->dev, "efuse probe success.\n");
 	return 0;
-
-err_free_efuse_io:
-	iounmap(efuse->iomem);
-err_free_efuse:
-	kfree(efuse);
-
-	return ret;
 }
 
 static void jz_efuse_remove(struct platform_device *dev)
@@ -874,8 +896,7 @@ static void jz_efuse_remove(struct platform_device *dev)
 	dev_info(efuse->dev, "del vddq_protect_timer!\n");
 	timer_delete(&efuse->vddq_protect_timer);
 #endif
-	iounmap(efuse->iomem);
-	kfree(efuse);
+	sysfs_remove_group(&dev->dev.kobj, &efuse_rw_attr_group);
 }
 
 static const struct of_device_id efuse_of_match[] = {

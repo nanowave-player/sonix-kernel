@@ -1212,6 +1212,17 @@ static void ingenic_mmc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct ingenic_mmc_host *host = mmc_priv(mmc);
 
+	/* Restore the probe reference before touching the controller. The
+	 * WLAN driver's manual-detect and reset references are independent.
+	 */
+	if (host->base_clock_off) {
+		if (ios->power_mode == MMC_POWER_OFF && !ios->clock)
+			return;
+		ingenic_mmc_clk_onoff(host, 1);
+		host->base_clock_off = false;
+		enable_irq(host->irq);
+	}
+
 	/*
 	 * The max bus width is set in the platformdata->capacity,
 	 * MMC_CAP_4_BIT_DATA: Can the host do 4 bit transfers
@@ -1295,6 +1306,16 @@ static void ingenic_mmc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		break;
 	case MMC_POWER_OFF:
 		ingenic_mmc_power_off(host);
+		/* Only the manually detected Wi-Fi host, never the SD slot.
+		 * Wait for the core to finish removal before gating the bus.
+		 */
+		if (IS_ENABLED(CONFIG_DT_HIBY_R1) && host->index == 0 &&
+		    host->pdata->removal == MANUAL && !ios->clock) {
+			/* The threaded IRQ reads MSC registers unconditionally. */
+			disable_irq(host->irq);
+			ingenic_mmc_clk_onoff(host, 0);
+			host->base_clock_off = true;
+		}
 		break;
 	default:
 		break;
@@ -1771,7 +1792,8 @@ static void mmc_ingenic_remove(struct platform_device *pdev)
 	free_irq(host->irq, host);
 	ingenic_mmc_gpio_deinit(host);
 	devm_iounmap(&pdev->dev, (void __iomem *)host->decshds[0].dma_desc);
-	ingenic_mmc_clk_onoff(host, 0);
+	if (!host->base_clock_off)
+		ingenic_mmc_clk_onoff(host, 0);
 
 	clk_put(host->clk_cgu);
 	clk_put(host->clk_gate);
@@ -1805,7 +1827,8 @@ static int mmc_ingenic_suspend(struct device *dev)
 	struct ingenic_mmc_host *host = platform_get_drvdata(pdev);
 	int ret = 0;
 
-	ingenic_mmc_clk_onoff(host, 0);
+	if (!host->base_clock_off)
+		ingenic_mmc_clk_onoff(host, 0);
 	/* if (host->mmc->card && host->mmc->card->type != MMC_TYPE_SDIO) { */
 	/*  ret = mmc_suspend_host(host->mmc); */
 	/* } */
@@ -1818,7 +1841,8 @@ static int mmc_ingenic_resume(struct device *dev)
 	struct ingenic_mmc_host *host = platform_get_drvdata(pdev);
 	int ret = 0;
 
-	ingenic_mmc_clk_onoff(host, 1);
+	if (!host->base_clock_off)
+		ingenic_mmc_clk_onoff(host, 1);
 	/* if (host->mmc->card && host->mmc->card->type != MMC_TYPE_SDIO) { */
 	/*  ret = mmc_resume_host(host->mmc); */
 	/* } */
