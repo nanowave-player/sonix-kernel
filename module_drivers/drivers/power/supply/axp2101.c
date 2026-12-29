@@ -1602,16 +1602,62 @@ static void axp_load_target(struct axp2101 *axp)
 		axp_set_charge_voltage(axp, axp_cv_mv[sel] * 1000);
 }
 
+/* Keep the selected run mode across suspend. The suspend override
+ * never changes the saved preference or the regulator voltage.
+ */
+static int axp2101_dcdc3_write(struct axp2101 *axp, bool pwm)
+{
+	return regmap_update_bits(axp->regmap, AXP_DCDC_PWM, BIT(4),
+				  pwm ? BIT(4) : 0);
+}
+
 static void axp2101_set_dcdc3_mode(struct axp2101 *axp)
 {
-	/* Leave unspecified boards alone. The bootloader may force PWM. */
-	if (!axp->dcdc3_pwm && !axp->dcdc3_auto)
-		return;
-
-	if (regmap_update_bits(axp->regmap, AXP_DCDC_PWM, BIT(4),
-			       axp->dcdc3_pwm ? BIT(4) : 0))
+	mutex_lock(&axp->lock);
+	if ((axp->dcdc3_pwm || axp->dcdc3_auto) &&
+	    axp2101_dcdc3_write(axp, axp->dcdc3_pwm))
 		dev_warn(axp->dev, "failed to set DCDC3 mode\n");
+	mutex_unlock(&axp->lock);
 }
+
+static ssize_t dcdc3_auto_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct axp2101 *axp = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret = regmap_read(axp->regmap, AXP_DCDC_PWM, &val);
+
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", !(val & BIT(4)));
+}
+
+static ssize_t dcdc3_auto_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct axp2101 *axp = dev_get_drvdata(dev);
+	bool automatic;
+	int ret = kstrtobool(buf, &automatic);
+
+	if (ret)
+		return ret;
+	mutex_lock(&axp->lock);
+	ret = axp2101_dcdc3_write(axp, !automatic);
+	if (!ret)
+		axp->dcdc3_pwm = !automatic;
+	mutex_unlock(&axp->lock);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(dcdc3_auto);
+
+static struct attribute *r1_dcdc3_attrs[] = {
+	&dev_attr_dcdc3_auto.attr,
+	NULL,
+};
+static const struct attribute_group r1_dcdc3_group = {
+	.attrs = r1_dcdc3_attrs,
+};
 
 static int axp2101_probe(struct i2c_client *client)
 {
@@ -1716,6 +1762,12 @@ static int axp2101_probe(struct i2c_client *client)
 	if (ret)
 		dev_warn(dev, "power off handler not registered: %d\n", ret);
 
+	if (axp->dcdc3_auto && of_machine_is_compatible("hiby,r1")) {
+		ret = devm_device_add_group(dev, &r1_dcdc3_group);
+		if (ret)
+			dev_warn(dev, "DCDC3 control unavailable: %d\n", ret);
+	}
+
 	dev_info(dev, "AXP2101 (chip 0x%02x)\n", chip_id);
 	return 0;
 
@@ -1741,8 +1793,10 @@ static int axp2101_suspend(struct device *dev)
 {
 	struct axp2101 *axp = dev_get_drvdata(dev);
 
+	mutex_lock(&axp->lock);
 	if (axp->dcdc3_pwm)
-		regmap_update_bits(axp->regmap, AXP_DCDC_PWM, BIT(4), 0);
+		axp2101_dcdc3_write(axp, false);
+	mutex_unlock(&axp->lock);
 	cancel_delayed_work_sync(&axp->work);
 	return 0;
 }

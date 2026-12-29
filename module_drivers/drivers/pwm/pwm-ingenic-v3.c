@@ -1220,6 +1220,77 @@ static const struct of_device_id ingenic_pwm_matches[] = {
 };
 MODULE_DEVICE_TABLE(of, ingenic_pwm_matches);
 
+/* Recompute counts from the requested nanoseconds. The PWM core skips
+ * unchanged requests, so reapplying through pwm_apply_might_sleep() would
+ * leave the old divider counts in the backlight and LED channels.
+ */
+static int r1_pwm_retime(struct ingenic_pwm_chip *priv, unsigned long rate)
+{
+	struct pwm_chip *chip = priv->chip;
+	unsigned int i;
+	int ret;
+
+	ret = clk_set_rate(priv->clk_pwm, rate);
+	if (ret)
+		return ret;
+	if (clk_get_rate(priv->clk_pwm) != rate)
+		return -ERANGE;
+
+	for (i = 0; i < chip->npwm; i++) {
+		struct pwm_device *pwm = &chip->pwms[i];
+
+		if (!pwm->state.enabled)
+			continue;
+		ret = ingenic_pwm_config(chip, pwm, pwm->state.duty_cycle,
+					 pwm->state.period);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static ssize_t pwm_clock_hz_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct ingenic_pwm_chip *priv = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lu\n", clk_get_rate(priv->clk_pwm));
+}
+
+static ssize_t pwm_clock_hz_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct ingenic_pwm_chip *priv = dev_get_drvdata(dev);
+	struct pwm_chip *chip = priv->chip;
+	unsigned long rate, old;
+	unsigned int i;
+	int ret;
+
+	if (kstrtoul(buf, 10, &rate) ||
+	    (rate != 87500000 && rate != 175000000 && rate != 350000000))
+		return -EINVAL;
+
+	/* Serialize the entire clock change with the core's .apply callbacks. */
+	guard(mutex)(&chip->nonatomic_lock);
+	if (!chip->operational)
+		return -ENODEV;
+
+	old = clk_get_rate(priv->clk_pwm);
+	if (rate == old)
+		return count;
+	if (clk_round_rate(priv->clk_pwm, rate) != rate)
+		return -ERANGE;
+	for (i = 0; i < chip->npwm; i++)
+		if (chip->pwms[i].state.enabled && priv->chan[i].mode != COMMON_MODE)
+			return -EBUSY;
+
+	ret = r1_pwm_retime(priv, rate);
+	if (ret && r1_pwm_retime(priv, old))
+		dev_err(dev, "failed to restore PWM clock and waveforms\n");
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(pwm_clock_hz);
+
 static int ingenic_pwm_probe(struct platform_device *pdev)
 {
 	struct ingenic_pwm_chip *chip;
@@ -1368,6 +1439,12 @@ static int ingenic_pwm_probe(struct platform_device *pdev)
 			dev_warn(&pdev->dev, "attribute %d create failed", i);
 	}
 
+	if (of_machine_is_compatible("hiby,r1")) {
+		ret = device_create_file(&pdev->dev, &dev_attr_pwm_clock_hz);
+		if (ret)
+			dev_warn(&pdev->dev, "PWM clock control unavailable: %d\n", ret);
+	}
+
 	dev_info(&pdev->dev, "pwm driver success!\n");
 	return 0;
 
@@ -1390,6 +1467,8 @@ static void ingenic_pwm_remove(struct platform_device *pdev)
 	if (!chip)
 		return;
 
+	if (of_machine_is_compatible("hiby,r1"))
+		device_remove_file(&pdev->dev, &dev_attr_pwm_clock_hz);
 	pwmchip_remove(chip->chip);
 	devm_clk_put(&pdev->dev, chip->clk_pwm);
 	devm_clk_put(&pdev->dev, chip->clk_gate);
