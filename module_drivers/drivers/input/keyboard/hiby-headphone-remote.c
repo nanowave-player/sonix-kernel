@@ -323,6 +323,7 @@ static void earpods_adc_work(struct work_struct *work)
 {
 	struct earpods_adc *ea = container_of(work, struct earpods_adc, work.work);
 	u32 delay_ms = ea->poll_ms;
+	unsigned long delay;
 	int mv;
 
 	mutex_lock(&ea->lock);
@@ -369,7 +370,10 @@ static void earpods_adc_work(struct work_struct *work)
 	}
 
 next:
-	queue_delayed_work(system_freezable_wq, &ea->work, msecs_to_jiffies(delay_ms));
+	delay = msecs_to_jiffies(delay_ms);
+	if (delay_ms > ea->poll_ms)
+		delay = hiby_idle_delay(delay);
+	queue_delayed_work(system_freezable_wq, &ea->work, delay);
 out:
 	mutex_unlock(&ea->lock);
 }

@@ -132,6 +132,7 @@ static void hiby_sound_switch_work(struct work_struct *work)
 	struct hiby_switch *sw;
 	unsigned int i;
 	int state, mv;
+	bool debounce = false;
 
 	for (i = 0; i < ss->count; i++) {
 		sw = ss->sw[i];
@@ -149,10 +150,12 @@ static void hiby_sound_switch_work(struct work_struct *work)
 			sw->reads = 0;
 		else if (++sw->reads >= SWITCH_DEBOUNCE_READS)
 			hiby_switch_set(sw, state);
+		debounce |= sw->reads != 0;
 	}
 
 	if (READ_ONCE(ss->enabled))
-		queue_delayed_work(system_freezable_wq, &ss->work, ss->interval);
+		queue_delayed_work(system_freezable_wq, &ss->work,
+				   debounce ? ss->interval : hiby_idle_delay(ss->interval));
 }
 
 static ssize_t enable_show(struct device *dev, struct device_attribute *attr, char *buf)
