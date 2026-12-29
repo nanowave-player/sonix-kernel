@@ -192,8 +192,8 @@
 		hiby,switch = "headset";
 		mic-supply = <&reg_mic>;
 		poll-interval = <10>;
-		hiby,play-pause-mv = <0 10>;
-		hiby,volume-up-mv = <50 250>;
+		hiby,play-pause-mv = <0 80>;
+		hiby,volume-up-mv = <80 250>;
 		hiby,volume-down-mv = <350 550>;
 		hiby,hold-ms = <500>;
 		hiby,repeat-ms = <200>;
