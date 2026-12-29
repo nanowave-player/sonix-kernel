@@ -53,6 +53,7 @@
 //
 // The charge current is not among them: /module_driver/charger_setup.sh sets
 // it at boot through usb's constant_charge_current_max.
+//   x-powers,dcdc3-auto-mode       DCDC3 automatically switches PWM/PFM
 //   x-powers,dcdc3-forced-pwm      DCDC3 in PWM mode while the system runs
 //   x-powers,dcdc4-by-soc-id       DCDC4 set from the SoC ID in the efuse:
 //                                  1.8 V on an X1600EN or HN, 1.2 V on an
@@ -87,7 +88,7 @@
 // axp_hold_check()); the battery's charge_held file says so.
 //
 // Loading writes the board's power setup (the power key, PWROK, VOFF, DCDC4
-// from the SoC ID, DCDC3 in PWM), and of the charger and the gauge the
+// from the SoC ID, DCDC3 mode), and of the charger and the gauge the
 // device tree's setup above: the rest is read
 // as the PMIC has it, and written only when asked (the power supplies'
 // writable properties, the regulators' consumers) and by the hold. Nothing
@@ -449,6 +450,7 @@ struct axp2101 {
 	bool charge_blocked;		// charge_control_limit_max = 100
 	bool charging_off;		// "charger" = 0
 	bool dcdc3_pwm;
+	bool dcdc3_auto;
 	bool chgled_on;			// the device tree's REG69h bit 0
 	unsigned int cv_sel;		// REG64h, constant_charge_voltage
 	unsigned int cv_max_sel;	// the battery's maximum, from the device tree
@@ -1600,6 +1602,17 @@ static void axp_load_target(struct axp2101 *axp)
 		axp_set_charge_voltage(axp, axp_cv_mv[sel] * 1000);
 }
 
+static void axp2101_set_dcdc3_mode(struct axp2101 *axp)
+{
+	/* Leave unspecified boards alone. The bootloader may force PWM. */
+	if (!axp->dcdc3_pwm && !axp->dcdc3_auto)
+		return;
+
+	if (regmap_update_bits(axp->regmap, AXP_DCDC_PWM, BIT(4),
+			       axp->dcdc3_pwm ? BIT(4) : 0))
+		dev_warn(axp->dev, "failed to set DCDC3 mode\n");
+}
+
 static int axp2101_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -1619,6 +1632,7 @@ static int axp2101_probe(struct i2c_client *client)
 	axp->input_limit = INPUT_LIMIT_MA;
 	axp->present = 1;
 	axp->vbat_ok[0] = axp->vbat_ok[1] = axp->vbat_ok[2] = true;
+	axp->dcdc3_auto = of_property_read_bool(dev->of_node, "x-powers,dcdc3-auto-mode");
 	axp->dcdc3_pwm = of_property_read_bool(dev->of_node, "x-powers,dcdc3-forced-pwm");
 	i2c_set_clientdata(client, axp);
 
@@ -1648,8 +1662,7 @@ static int axp2101_probe(struct i2c_client *client)
 					     axp2101_regulators[i].name);
 	}
 
-	if (axp->dcdc3_pwm)
-		regmap_update_bits(axp->regmap, AXP_DCDC_PWM, BIT(4), BIT(4));
+	axp2101_set_dcdc3_mode(axp);
 	axp2101_setup_dt(axp);
 	axp_load_model(axp);
 	axp2101_read_charger(axp);
@@ -1742,8 +1755,7 @@ static int axp2101_resume(struct device *dev)
 	// A status the interrupt could not clear keeps the pin low: no edge.
 	if (client->irq > 0)
 		axp2101_setup_irq(axp);
-	if (axp->dcdc3_pwm)
-		regmap_update_bits(axp->regmap, AXP_DCDC_PWM, BIT(4), BIT(4));
+	axp2101_set_dcdc3_mode(axp);
 	queue_delayed_work(system_freezable_wq, &axp->work, msecs_to_jiffies(POLL_MS));
 	return 0;
 }
