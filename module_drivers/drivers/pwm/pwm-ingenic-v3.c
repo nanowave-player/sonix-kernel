@@ -23,6 +23,7 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/err.h>
 #include <linux/slab.h>
@@ -1299,7 +1300,10 @@ static int ingenic_pwm_probe(struct platform_device *pdev)
 	}
 
 	if (chip->clk_pwm) {
-		ret = clk_set_rate(chip->clk_pwm, DEFAULT_PWM_CLK_RATE);
+		unsigned long rate = of_machine_is_compatible("hiby,r1") ?
+			87500000UL : DEFAULT_PWM_CLK_RATE;
+
+		ret = clk_set_rate(chip->clk_pwm, rate);
 		if (ret)
 			dev_err(&pdev->dev, "set pwm clock rate failed!\n");
 		ret = clk_prepare_enable(chip->clk_pwm);
