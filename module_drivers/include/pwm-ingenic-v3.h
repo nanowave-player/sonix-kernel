@@ -115,6 +115,8 @@ struct ingenic_pwm_chip {
 	struct pwm_chip *chip;	/* from pwmchip_alloc(), its drvdata is this */
 	struct clk *clk_pwm;
 	struct clk *clk_gate;
+	bool gate_when_idle;
+	bool clocks_gated;
 	void __iomem    *iomem;
 	int irq;
 	struct mutex mutex;

@@ -39,6 +39,7 @@
 #include <linux/sysfs.h>
 #include <irq.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
 #include <dt-bindings/dma/ingenic-pdma.h>
@@ -698,8 +699,60 @@ static int ingenic_pwm_set_polarity(struct pwm_chip *chip,
 	return 0;
 }
 
-static int ingenic_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
-			     const struct pwm_state *state)
+/* The PWM core serializes .apply and the R1 sysfs paths with nonatomic_lock.
+ * Keep both clocks prepared, as at probe, and only drop their enable counts.
+ */
+static int r1_pwm_wake(struct ingenic_pwm_chip *priv)
+{
+	int ret;
+
+	if (!priv->clocks_gated)
+		return 0;
+
+	ret = clk_enable(priv->clk_pwm);
+	if (ret)
+		return ret;
+	ret = clk_enable(priv->clk_gate);
+	if (ret) {
+		clk_disable(priv->clk_pwm);
+		return ret;
+	}
+	WRITE_ONCE(priv->clocks_gated, false);
+	return 0;
+}
+
+static void r1_pwm_gate_idle(struct ingenic_pwm_chip *priv)
+{
+	unsigned int i;
+	int active;
+
+	if (!priv->gate_when_idle || priv->clocks_gated)
+		return;
+
+	/* pwm-leds leaves zero-duty outputs enabled. Check the programmed
+	 * channels, since the core caches the new state only after .apply.
+	 */
+	for (i = 0; i < priv->chip->npwm; i++) {
+		struct ingenic_pwm_chan *chan = &priv->chan[i];
+
+		if (chan->mode != COMMON_MODE || chan->trigger_en ||
+		    ((chan->flags & PWM_ENABLE_FLAG) && chan->duty_ns))
+			return;
+	}
+	/* Allow the last cycle to finish (the R1 LEDs run at 10 kHz). */
+	if (read_poll_timeout(pwm_enable_status, active, !active, 10, 200,
+			      false, priv))
+		return;
+
+	/* The shared IRQ handler must not access the gated registers. */
+	WRITE_ONCE(priv->clocks_gated, true);
+	synchronize_irq(priv->irq);
+	clk_disable(priv->clk_gate);
+	clk_disable(priv->clk_pwm);
+}
+
+static int ingenic_pwm_apply_state(struct pwm_chip *chip, struct pwm_device *pwm,
+				   const struct pwm_state *state)
 {
 	int err;
 	bool enabled = pwm->state.enabled;
@@ -729,6 +782,20 @@ static int ingenic_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	return 0;
 }
 
+static int ingenic_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+			     const struct pwm_state *state)
+{
+	struct ingenic_pwm_chip *priv = to_ingenic_chip(chip);
+	int ret;
+
+	ret = r1_pwm_wake(priv);
+	if (ret)
+		return ret;
+	ret = ingenic_pwm_apply_state(chip, pwm, state);
+	r1_pwm_gate_idle(priv);
+	return ret;
+}
+
 static const struct pwm_ops ingenic_pwm_ops = {
 	.request = ingenic_pwm_request,
 	.free = ingenic_pwm_free,
@@ -740,7 +807,9 @@ static ssize_t pwm_enable_show(struct device *dev,
 {
 	struct ingenic_pwm_chip *ingenic_pwm = dev_get_drvdata(dev);
 
-	return sprintf(buf, "0x%x", pwm_enable_status(ingenic_pwm));
+	guard(mutex)(&ingenic_pwm->chip->nonatomic_lock);
+	return sprintf(buf, "0x%x", ingenic_pwm->clocks_gated ? 0 :
+		       pwm_enable_status(ingenic_pwm));
 }
 
 static ssize_t pwm_enable_store(struct device *dev,
@@ -783,7 +852,7 @@ static ssize_t pwm_prescale_store(struct device *dev,
 	struct ingenic_pwm_chip *ingenic_pwm = dev_get_drvdata(dev);
 	struct ingenic_pwm_chan *ingenic_chan =
 		&ingenic_pwm->chan[ingenic_pwm->debug_current_id];
-	int prescale;
+	int prescale, ret;
 	int channel = ingenic_pwm->debug_current_id;
 	const char *str = buf;
 	int ret_count = 0;
@@ -799,8 +868,13 @@ static ssize_t pwm_prescale_store(struct device *dev,
 		       prescale);
 		return -1;
 	}
+	guard(mutex)(&ingenic_pwm->chip->nonatomic_lock);
+	ret = r1_pwm_wake(ingenic_pwm);
+	if (ret)
+		return ret;
 	pwm_clk_config(ingenic_pwm, channel, prescale - 1);
 	ingenic_chan->sys_prescale = prescale;
+	r1_pwm_gate_idle(ingenic_pwm);
 
 	return count;
 }
@@ -1167,6 +1241,9 @@ static irqreturn_t ingenic_pwm_interrupt(int irq, void *dev_id)
 		(struct ingenic_pwm_chip *)(dev_id);
 	int n;
 
+	if (READ_ONCE(ingenic_pwm->clocks_gated))
+		return IRQ_NONE;
+
 	under_st = pwm_dma_under_status(ingenic_pwm) &
 		   pwm_readl(ingenic_pwm, PWM_DFIE);
 
@@ -1284,9 +1361,13 @@ static ssize_t pwm_clock_hz_store(struct device *dev, struct device_attribute *a
 		if (chip->pwms[i].state.enabled && priv->chan[i].mode != COMMON_MODE)
 			return -EBUSY;
 
+	ret = r1_pwm_wake(priv);
+	if (ret)
+		return ret;
 	ret = r1_pwm_retime(priv, rate);
 	if (ret && r1_pwm_retime(priv, old))
 		dev_err(dev, "failed to restore PWM clock and waveforms\n");
+	r1_pwm_gate_idle(priv);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(pwm_clock_hz);
@@ -1295,6 +1376,7 @@ static int ingenic_pwm_probe(struct platform_device *pdev)
 {
 	struct ingenic_pwm_chip *chip;
 	struct resource *res;
+	bool gate_idle = of_machine_is_compatible("hiby,r1");
 	int err = 0;
 	int ret = 0;
 	int i = 0;
@@ -1366,8 +1448,10 @@ static int ingenic_pwm_probe(struct platform_device *pdev)
 
 	if (chip->clk_gate) {
 		ret = clk_prepare_enable(chip->clk_gate);
-		if (ret)
+		if (ret) {
+			gate_idle = false;
 			dev_err(&pdev->dev, "enable pwm clock gate failed!\n");
+		}
 	}
 
 	if (chip->clk_pwm) {
@@ -1378,8 +1462,10 @@ static int ingenic_pwm_probe(struct platform_device *pdev)
 		if (ret)
 			dev_err(&pdev->dev, "set pwm clock rate failed!\n");
 		ret = clk_prepare_enable(chip->clk_pwm);
-		if (ret)
+		if (ret) {
+			gate_idle = false;
 			dev_err(&pdev->dev, "enable pwm clock failed!\n");
+		}
 	}
 
 	chip->chip = devm_pwmchip_alloc(&pdev->dev, chip->chip_priv->npwm, 0);
@@ -1389,6 +1475,7 @@ static int ingenic_pwm_probe(struct platform_device *pdev)
 	chip->chip->ops = &ingenic_pwm_ops;
 	chip->phys = res->start;
 
+	mutex_init(&chip->mutex);
 	ret = pwmchip_add(chip->chip);
 	if (ret < 0) {
 		devm_kfree(&pdev->dev, chip);
@@ -1431,7 +1518,12 @@ static int ingenic_pwm_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, chip);
-	mutex_init(&chip->mutex);
+	if (gate_idle) {
+		guard(mutex)(&chip->chip->nonatomic_lock);
+
+		chip->gate_when_idle = true;
+		r1_pwm_gate_idle(chip);
+	}
 
 	for (i = 0; i < ARRAY_SIZE(pwm_device_attributes); i++) {
 		ret = device_create_file(&pdev->dev, &pwm_device_attributes[i]);
@@ -1470,6 +1562,15 @@ static void ingenic_pwm_remove(struct platform_device *pdev)
 	if (of_machine_is_compatible("hiby,r1"))
 		device_remove_file(&pdev->dev, &dev_attr_pwm_clock_hz);
 	pwmchip_remove(chip->chip);
+	free_irq(chip->irq, chip);
+	if (chip->gate_when_idle) {
+		if (!chip->clocks_gated) {
+			clk_disable(chip->clk_gate);
+			clk_disable(chip->clk_pwm);
+		}
+		clk_unprepare(chip->clk_gate);
+		clk_unprepare(chip->clk_pwm);
+	}
 	devm_clk_put(&pdev->dev, chip->clk_pwm);
 	devm_clk_put(&pdev->dev, chip->clk_gate);
 	devm_kfree(&pdev->dev, chip->debug_pwm);
