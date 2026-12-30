@@ -790,6 +790,7 @@ static enum power_supply_property axp2101_usb_props[] = {
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
@@ -823,6 +824,11 @@ static int axp_bat_get_property(struct power_supply *psy, enum power_supply_prop
 	case POWER_SUPPLY_PROP_STATUS:
 		if (!axp->present) {
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			return 0;
+		}
+		if (READ_ONCE(axp->charging_off)) {
+			val->intval = axp->usb_online ? POWER_SUPPLY_STATUS_NOT_CHARGING :
+						       POWER_SUPPLY_STATUS_DISCHARGING;
 			return 0;
 		}
 		if (axp->held && axp->usb_online) {
@@ -1018,6 +1024,11 @@ static int axp_usb_get_property(struct power_supply *psy, enum power_supply_prop
 	case POWER_SUPPLY_PROP_ONLINE:
 		val->intval = axp->usb_online;
 		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = READ_ONCE(axp->charging_off) ?
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = USB_VOLTAGE_NOW;
 		return 0;
@@ -1087,7 +1098,7 @@ static ssize_t charger_show(struct device *dev, struct device_attribute *attr, c
 {
 	struct axp2101 *axp = power_supply_get_drvdata(dev_get_drvdata(dev));
 
-	return sysfs_emit(buf, "%d\n", !axp->charging_off);
+	return sysfs_emit(buf, "%d\n", !READ_ONCE(axp->charging_off));
 }
 
 static ssize_t charger_store(struct device *dev, struct device_attribute *attr, const char *buf,
@@ -1100,8 +1111,11 @@ static ssize_t charger_store(struct device *dev, struct device_attribute *attr, 
 	ret = kstrtol(buf, 0, &val);
 	if (ret)
 		return ret;
-	axp->charging_off = !val;
+	WRITE_ONCE(axp->charging_off, !val);
 	axp_set_charge_current(axp, val ? axp->charge_current : 0);
+	power_supply_changed(axp->bat);
+	if (!IS_ERR_OR_NULL(axp->usb))
+		power_supply_changed(axp->usb);
 	return count;
 }
 static DEVICE_ATTR_RW(charger);
@@ -1213,6 +1227,8 @@ static const struct power_supply_desc axp2101_bat_desc = {
 static const struct power_supply_desc axp2101_usb_desc = {
 	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.properties = axp2101_usb_props,
 	.num_properties = ARRAY_SIZE(axp2101_usb_props),
 	.get_property = axp_usb_get_property,
@@ -1253,7 +1269,7 @@ static void axp_check_vbus(struct axp2101 *axp)
 		power_supply_changed(axp->usb);
 		power_supply_changed(axp->bat);
 	} else if (online && axp->plug_count < PLUG_SETTLE) {
-		if (++axp->plug_count == PLUG_SETTLE && !axp->charging_off &&
+		if (++axp->plug_count == PLUG_SETTLE && !READ_ONCE(axp->charging_off) &&
 		    axp->charge_current_set)
 			axp_set_charge_current(axp, axp->charge_current);
 	}

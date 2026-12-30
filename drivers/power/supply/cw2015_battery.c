@@ -602,10 +602,17 @@ static void cw_update_voltage(struct cw_battery *cw_bat)
 
 static void cw_update_status(struct cw_battery *cw_bat)
 {
+	union power_supply_propval behaviour;
 	int status = POWER_SUPPLY_STATUS_DISCHARGING;
 
 	if (cw_bat->charger_attached) {
-		if (cw_bat->soc >= 100)
+		/* External power remains online when the HiBy charger is disabled. */
+		if (cw_bat->hiby_soc &&
+		    !power_supply_get_property_from_supplier(cw_bat->rk_bat,
+				POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &behaviour) &&
+		    behaviour.intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+			status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		else if (cw_bat->soc >= 100)
 			status = POWER_SUPPLY_STATUS_FULL;
 		else
 			status = POWER_SUPPLY_STATUS_CHARGING;
