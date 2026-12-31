@@ -1967,11 +1967,33 @@ int cpufreq_generic_suspend(struct cpufreq_policy *policy)
 }
 EXPORT_SYMBOL(cpufreq_generic_suspend);
 
+#ifdef CONFIG_DT_HIBY_R1
+static bool r1_hold_max;
+static bool r1_restart_pending;
+
+/* Keep the R1 governor stopped through device completion and console
+ * resume. Restarting ondemand earlier has coincided with resume hangs.
+ */
+void cpufreq_r1_suspend_begin(void)
+{
+	r1_hold_max = true;
+}
+#endif
+
 static void cpufreq_suspend_policy(struct cpufreq_policy *policy)
 {
 	guard(cpufreq_policy_write)(policy);
 
 	cpufreq_stop_governor(policy);
+#ifdef CONFIG_DT_HIBY_R1
+	/* Same target as performance, without destroying governor tunables. */
+	if (r1_hold_max && policy->cpu == 0) {
+		int ret = __cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
+
+		if (ret)
+			r1_hold_max = false;
+	}
+#endif
 	policy->suspended = true;
 }
 
@@ -2017,6 +2039,12 @@ static void cpufreq_resume_policy(struct cpufreq_policy *policy, bool start)
 	if (!policy->suspended)
 		return;
 
+#ifdef CONFIG_DT_HIBY_R1
+	if (r1_hold_max && start && policy->cpu == 0 && !policy_is_inactive(policy)) {
+		r1_restart_pending = true;
+		return;
+	}
+#endif
 	policy->suspended = false;
 
 	if (policy_is_inactive(policy)) {
@@ -2044,6 +2072,24 @@ static void cpufreq_resume_policy(struct cpufreq_policy *policy, bool start)
 		pr_err("%s: Failed to start governor for CPU%u's policy\n",
 		       __func__, policy->cpu);
 }
+
+#ifdef CONFIG_DT_HIBY_R1
+void cpufreq_r1_resume_end(void)
+{
+	struct cpufreq_policy *policy;
+
+	r1_hold_max = false;
+	if (r1_restart_pending) {
+		guard(cpus_read_lock)();
+
+		r1_restart_pending = false;
+		for_each_policy(policy) {
+			if (policy->cpu == 0)
+				cpufreq_resume_policy(policy, true);
+		}
+	}
+}
+#endif
 
 /**
  * cpufreq_resume() - Resume CPUFreq governors.

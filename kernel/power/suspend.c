@@ -15,6 +15,7 @@
 #include <linux/init.h>
 #include <linux/console.h>
 #include <linux/cpu.h>
+#include <linux/cpufreq.h>
 #include <linux/cpuidle.h>
 #include <linux/gfp.h>
 #include <linux/io.h>
@@ -522,6 +523,7 @@ int suspend_devices_and_enter(suspend_state_t state)
 	if (error)
 		goto Close;
 
+	cpufreq_r1_suspend_begin();
 	console_suspend_all();
 	suspend_test_start();
 	error = dpm_suspend_start(PMSG_SUSPEND);
@@ -547,6 +549,7 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Close:
 	platform_resume_end(state);
+	cpufreq_r1_resume_end();
 	pm_suspend_target_state = PM_SUSPEND_ON;
 	return error;
 
