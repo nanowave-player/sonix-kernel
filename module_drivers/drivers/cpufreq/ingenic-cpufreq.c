@@ -1,3 +1,4 @@
+#include <linux/r1_resume_trace.h>
 #include <linux/clk.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
@@ -226,8 +227,12 @@ static int ingenic_cpufreq_target(struct cpufreq_policy *policy, unsigned int in
 	 * far above the target while the parent changes.
 	 */
 	clk_set_rate(clk_cpu_l2c, freq_new);
-	if (!clk_is_match(clk_get_parent(ingenic_cpufreq->mux), parent))
+	if (!clk_is_match(clk_get_parent(ingenic_cpufreq->mux), parent)) {
+		r1_pm_trace("mux switch target=%lu parent=%u", freq_new,
+			    (unsigned int)freq_table[index].driver_data);
 		clk_set_parent(ingenic_cpufreq->mux, parent);
+		r1_clock_trace("mux");
+	}
 	clk_set_rate(clk_cpu_l2c, freq_new);
 
 	if (freq_new < freq_old)

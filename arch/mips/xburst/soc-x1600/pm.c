@@ -1,3 +1,4 @@
+#include <linux/r1_resume_trace.h>
 #include <linux/init.h>
 #include <linux/pm.h>
 #include <linux/suspend.h>
@@ -622,6 +623,17 @@ static noinline void cpu_sleep(void)
 	TCSM_PCHAR('F');
 }
 
+/* Only sample with DDR accessible, outside the copied TCSM routines. */
+#if defined(CONFIG_PM) && defined(CONFIG_DT_HIBY_R1) && IS_BUILTIN(CONFIG_PSTORE_RAM) && defined(CONFIG_PSTORE_CONSOLE)
+void r1_clock_trace(const char *stage)
+{
+	r1_pm_trace("clock %s cpccr=%08x cpcsr=%08x", stage,
+		    (u32)cpm_inl(CPM_CPCCR), (u32)cpm_inl(CPM_CPCSR));
+	r1_pm_trace("pll %s apll=%08x mpll=%08x", stage,
+		    (u32)cpm_inl(CPM_CPAPCR), (u32)cpm_inl(CPM_CPMPCR));
+}
+#endif
+
 static int x1600_pm_enter(suspend_state_t state)
 {
 	extern volatile u8 *uart_base;
@@ -688,11 +700,16 @@ static int x1600_pm_enter(suspend_state_t state)
 	printk("intc1 mask = 0x%x\n", *(volatile unsigned int *)0xb0001024);
 #endif
 
+	r1_pm_trace("intc mask=%08x/%08x", *(volatile u32 *)0xb0001004,
+		    *(volatile u32 *)0xb0001024);
+	r1_clock_trace("before");
 	mb(); /* the TCSM code and sleep_param are written before sleeping */
 	save_goto((unsigned int)SLEEP_CPU_SLEEP_TEXT);
 	mb(); /* back from sleep: nothing is read before the wake-up */
 
+	r1_clock_trace("wake");
 	soc_post_wakeup();
+	r1_clock_trace("restored");
 
 	show_wakeup_sources();
 

@@ -5,6 +5,7 @@
  * This file contains power management functions related to interrupts.
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/irq.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
@@ -19,6 +20,7 @@ void irq_pm_handle_wakeup(struct irq_desc *desc)
 	desc->istate |= IRQS_SUSPENDED | IRQS_PENDING;
 	desc->depth++;
 	irq_disable(desc);
+	r1_pm_trace("wake irq=%u", irq_desc_get_irq(desc));
 	pm_system_irq_wakeup(irq_desc_get_irq(desc));
 }
 
@@ -84,6 +86,9 @@ static bool suspend_device_irq(struct irq_desc *desc)
 			__enable_irq(desc);
 			irqd_set(irqd, IRQD_IRQ_ENABLED_ON_SUSPEND);
 		}
+		r1_pm_trace("armed irq=%u disabled=%d name=%.42s",
+			    irq_desc_get_irq(desc), !!irqd_irq_disabled(irqd),
+			    desc->action->name ?: "?");
 		/*
 		 * We return true here to force the caller to issue
 		 * synchronize_irq(). We need to make sure that the

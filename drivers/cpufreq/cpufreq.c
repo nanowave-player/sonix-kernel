@@ -14,6 +14,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/r1_resume_trace.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpu_cooling.h>
@@ -1988,7 +1989,13 @@ static void cpufreq_suspend_policy(struct cpufreq_policy *policy)
 #ifdef CONFIG_DT_HIBY_R1
 	/* Same target as performance, without destroying governor tunables. */
 	if (r1_hold_max && policy->cpu == 0) {
-		int ret = __cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
+		int ret;
+
+		r1_clock_trace("target");
+		ret = __cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
+		r1_pm_trace("cpufreq hold rc=%d cur=%u max=%u", ret,
+			    policy->cur, policy->max);
+		r1_clock_trace("held");
 
 		if (ret)
 			r1_hold_max = false;
@@ -2041,6 +2048,7 @@ static void cpufreq_resume_policy(struct cpufreq_policy *policy, bool start)
 
 #ifdef CONFIG_DT_HIBY_R1
 	if (r1_hold_max && start && policy->cpu == 0 && !policy_is_inactive(policy)) {
+		r1_pm_trace("governor deferred");
 		r1_restart_pending = true;
 		return;
 	}
@@ -2078,6 +2086,7 @@ void cpufreq_r1_resume_end(void)
 {
 	struct cpufreq_policy *policy;
 
+	r1_pm_trace("governor pending=%d", r1_restart_pending);
 	r1_hold_max = false;
 	if (r1_restart_pending) {
 		guard(cpus_read_lock)();

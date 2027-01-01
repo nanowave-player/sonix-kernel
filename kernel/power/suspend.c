@@ -9,6 +9,7 @@
 
 #define pr_fmt(fmt) "PM: " fmt
 
+#include <linux/r1_resume_trace.h>
 #include <linux/string.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -396,6 +397,7 @@ static int suspend_prepare(suspend_state_t state)
 
 	dpm_save_failed_step(SUSPEND_FREEZE);
 	filesystems_thaw();
+	r1_pm_trace("post suspend notifiers");
 	pm_notifier_call_chain(PM_POST_SUSPEND);
  Restore:
 	pm_restore_console();
@@ -429,6 +431,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	if (error)
 		goto Platform_finish;
 
+	r1_pm_trace("devices late");
 	error = dpm_suspend_late(PMSG_SUSPEND);
 	if (error) {
 		pr_err("late suspend of devices failed\n");
@@ -438,6 +441,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 	if (error)
 		goto Devices_early_resume;
 
+	r1_pm_trace("devices noirq");
 	error = dpm_suspend_noirq(PMSG_SUSPEND);
 	if (error) {
 		pr_err("noirq suspend of devices failed\n");
@@ -464,24 +468,31 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
 	system_state = SYSTEM_SUSPEND;
 
+	r1_pm_trace("syscore suspend");
 	error = syscore_suspend();
 	if (!error) {
 		*wakeup = pm_wakeup_pending();
 		if (!(suspend_test(TEST_CORE) || *wakeup)) {
 			trace_suspend_resume(TPS("machine_suspend"),
 				state, true);
+			r1_pm_trace("platform enter");
 			error = suspend_ops->enter(state);
+			r1_pm_trace("platform returned rc=%d", error);
 			trace_suspend_resume(TPS("machine_suspend"),
 				state, false);
 		} else if (*wakeup) {
 			error = -EBUSY;
 		}
+		r1_pm_trace("syscore resume");
 		syscore_resume();
+		r1_pm_trace("syscore resumed");
 	}
 
 	system_state = SYSTEM_RUNNING;
 
+	r1_pm_trace("enable IRQs");
 	arch_suspend_enable_irqs();
+	r1_pm_trace("IRQs enabled");
 	BUG_ON(irqs_disabled());
 
  Enable_cpus:
@@ -489,12 +500,14 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
  Platform_wake:
 	platform_resume_noirq(state);
+	r1_pm_trace("devices resume noirq");
 	dpm_resume_noirq(PMSG_RESUME);
 
  Platform_early_resume:
 	platform_resume_early(state);
 
  Devices_early_resume:
+	r1_pm_trace("devices resume early");
 	dpm_resume_early(PMSG_RESUME);
 
  Platform_finish:
@@ -523,10 +536,14 @@ int suspend_devices_and_enter(suspend_state_t state)
 	if (error)
 		goto Close;
 
+	r1_clock_trace("initial");
 	cpufreq_r1_suspend_begin();
+	r1_pm_trace("console suspend");
 	console_suspend_all();
 	suspend_test_start();
+	r1_pm_trace("devices suspend");
 	error = dpm_suspend_start(PMSG_SUSPEND);
+	r1_pm_trace("devices suspended rc=%d", error);
 	if (error) {
 		pr_err("Some devices failed to suspend, or early wake event detected\n");
 		goto Recover_platform;
@@ -541,15 +558,22 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Resume_devices:
 	suspend_test_start();
+	r1_clock_trace("devices");
 	dpm_resume_end(PMSG_RESUME);
+	r1_pm_trace("devices complete irq=%u", pm_wakeup_irq());
 	suspend_test_finish("resume devices");
 	trace_suspend_resume(TPS("console_resume_all"), state, true);
+	r1_pm_trace("console resume");
 	console_resume_all();
+	r1_pm_trace("console resumed");
 	trace_suspend_resume(TPS("console_resume_all"), state, false);
 
  Close:
+	r1_pm_trace("platform end");
 	platform_resume_end(state);
+	r1_pm_trace("cpufreq restore");
 	cpufreq_r1_resume_end();
+	r1_clock_trace("end");
 	pm_suspend_target_state = PM_SUSPEND_ON;
 	return error;
 
@@ -566,8 +590,11 @@ int suspend_devices_and_enter(suspend_state_t state)
  */
 static void suspend_finish(void)
 {
+	r1_pm_trace("thaw processes");
 	suspend_thaw_processes();
+	r1_pm_trace("thaw filesystems");
 	filesystems_thaw();
+	r1_pm_trace("post suspend notifiers");
 	pm_notifier_call_chain(PM_POST_SUSPEND);
 	pm_restore_console();
 }
@@ -613,7 +640,9 @@ static int enter_state(suspend_state_t state)
 
 	pm_pr_dbg("Preparing system for sleep (%s)\n", mem_sleep_labels[state]);
 	pm_suspend_clear_flags();
+	r1_pm_trace("prepare");
 	error = suspend_prepare(state);
+	r1_pm_trace("prepare done rc=%d", error);
 	if (error)
 		goto Unlock;
 
@@ -627,7 +656,9 @@ static int enter_state(suspend_state_t state)
  Finish:
 	events_check_enabled = false;
 	pm_pr_dbg("Finishing wakeup.\n");
+	r1_pm_trace("finish");
 	suspend_finish();
+	r1_pm_trace("finish done");
  Unlock:
 	mutex_unlock(&system_transition_mutex);
 	return error;
@@ -648,7 +679,9 @@ int pm_suspend(suspend_state_t state)
 		return -EINVAL;
 
 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
+	r1_pm_trace("suspend begin state=%d", state);
 	error = enter_state(state);
+	r1_pm_trace("suspend exit rc=%d", error);
 	dpm_save_errno(error);
 	pr_info("suspend exit\n");
 	return error;

@@ -18,6 +18,7 @@
 #define pr_fmt(fmt) "PM: " fmt
 #define dev_fmt pr_fmt
 
+#include <linux/r1_resume_trace.h>
 #include <linux/device.h>
 #include <linux/export.h>
 #include <linux/mutex.h>
@@ -510,7 +511,9 @@ static int dpm_run_callback(pm_callback_t cb, struct device *dev,
 
 	pm_dev_dbg(dev, state, info);
 	trace_device_pm_callback_start(dev, info, state.event);
+	r1_pm_trace("+ callback %x %.48s", state.event, dev_name(dev));
 	error = cb(dev);
+	r1_pm_trace("+ returned %d %.48s", error, dev_name(dev));
 	trace_device_pm_callback_end(dev, error);
 	suspend_report_result(dev, cb, error);
 
@@ -1344,6 +1347,7 @@ void dpm_complete(pm_message_t state)
 		mutex_unlock(&dpm_list_mtx);
 
 		trace_device_pm_callback_start(dev, "", state.event);
+		r1_pm_trace("+ complete %.48s", dev_name(dev));
 		device_complete(dev, state);
 		trace_device_pm_callback_end(dev, 0);
 
@@ -1355,9 +1359,12 @@ void dpm_complete(pm_message_t state)
 	mutex_unlock(&dpm_list_mtx);
 
 	/* Start resuming thermal control */
+	r1_pm_trace("thermal complete");
 	thermal_pm_complete();
 	/* Allow device probing and trigger re-probing of deferred devices */
+	r1_pm_trace("unblock probing");
 	device_unblock_probing();
+	r1_pm_trace("probing unblocked");
 	trace_suspend_resume(TPS("dpm_complete"), state.event, false);
 }
 

@@ -8,6 +8,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/r1_resume_trace.h>
 #include <linux/kernel.h>
 #include <linux/err.h>
 #include <linux/module.h>
@@ -451,6 +452,30 @@ static struct ramoops_context oops_cxt = {
 		.erase	= ramoops_pstore_erase,
 	},
 };
+
+#if defined(CONFIG_PM) && defined(CONFIG_DT_HIBY_R1) && IS_BUILTIN(CONFIG_PSTORE_RAM) && defined(CONFIG_PSTORE_CONSOLE)
+/* Bypass printk: the console is suspended during the critical interval. */
+static bool resume_detail;
+module_param(resume_detail, bool, 0644);
+
+void notrace r1_pm_trace(const char *fmt, ...)
+{
+	static atomic_t seq = ATOMIC_INIT(0);
+	struct persistent_ram_zone *zone = READ_ONCE(oops_cxt.cprz);
+	char buf[128];
+	va_list ap;
+	int len;
+
+	if (!zone || (*fmt == '+' && !READ_ONCE(resume_detail)))
+		return;
+	len = scnprintf(buf, sizeof(buf), "\nR1PM %d ", atomic_inc_return(&seq));
+	va_start(ap, fmt);
+	len += vscnprintf(buf + len, sizeof(buf) - len - 1, fmt, ap);
+	va_end(ap);
+	buf[len++] = '\n';
+	persistent_ram_write(zone, buf, len);
+}
+#endif
 
 static void ramoops_free_przs(struct ramoops_context *cxt)
 {

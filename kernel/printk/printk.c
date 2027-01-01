@@ -19,6 +19,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/r1_resume_trace.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/tty.h>
@@ -2838,7 +2839,9 @@ void console_resume_all(void)
 		 * contexts must be able to see they are no longer suspended so
 		 * that they are guaranteed to wake up and resume printing.
 		 */
+		r1_pm_trace("console synchronize_srcu");
 		synchronize_srcu(&console_srcu);
+		r1_pm_trace("console srcu done");
 	}
 
 	printk_get_console_flush_type(&ft);
@@ -2849,6 +2852,7 @@ void console_resume_all(void)
 	else
 		wake_up_klogd();
 
+	r1_pm_trace("console pr_flush");
 	pr_flush(1000, true);
 }
 
