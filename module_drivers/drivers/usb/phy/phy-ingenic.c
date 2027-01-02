@@ -178,6 +178,13 @@ static int is_id_host(struct usb_phy_data *usb_phy)
 	return gpiod_get_value(usb_phy->id_gpiod);
 }
 
+/* Keep GPIO bounce on one timer. Freezable work cannot run against a
+ * suspended PHY, even if a wake IRQ races cancellation in suspend. */
+static void ingenic_queue_detection(struct delayed_work *work)
+{
+	mod_delayed_work(system_freezable_wq, work, msecs_to_jiffies(100));
+}
+
 static void gpio_vbus_work(struct work_struct *work)
 {
 	struct usb_phy_data *usb_phy =
@@ -233,7 +240,7 @@ static irqreturn_t gpio_vbus_irq(int irq, void *data)
 	        otg->gadget ? otg->gadget->name : "none");
 
 	if (otg->gadget) {
-		schedule_delayed_work(&usb_phy->vbus_work, msecs_to_jiffies(100));
+		ingenic_queue_detection(&usb_phy->vbus_work);
 	}
 
 	return IRQ_HANDLED;
@@ -278,7 +285,7 @@ static irqreturn_t gpio_id_irq(int irq, void *data)
 
 	dev_dbg(&pdev->dev, "ID %s\n", is_id_host(usb_phy) ? "host" : "device");
 
-	schedule_delayed_work(&usb_phy->id_work, msecs_to_jiffies(100));
+	ingenic_queue_detection(&usb_phy->id_work);
 
 	return IRQ_HANDLED;
 }
@@ -728,6 +735,11 @@ static int ingenic_usb_phy_pm_suspend(struct device *dev)
 {
 	struct usb_phy_data *usb_phy = dev_get_drvdata(dev);
 
+	if (usb_phy->id_gpiod)
+		cancel_delayed_work_sync(&usb_phy->id_work);
+	if (usb_phy->vbus_gpiod)
+		cancel_delayed_work_sync(&usb_phy->vbus_work);
+
 	if (usb_phy->vbus_wakeup && usb_phy->vbus_gpiod) {
 		enable_irq_wake(usb_phy->vbus_irq);
 	}
@@ -748,7 +760,7 @@ static int ingenic_usb_phy_pm_resume(struct device *dev)
 			disable_irq_wake(usb_phy->vbus_irq);
 		}
 		if (usb_phy->phy.otg->gadget) {
-			schedule_delayed_work(&usb_phy->vbus_work, msecs_to_jiffies(100));
+			ingenic_queue_detection(&usb_phy->vbus_work);
 		}
 	}
 
@@ -757,7 +769,7 @@ static int ingenic_usb_phy_pm_resume(struct device *dev)
 			disable_irq_wake(usb_phy->id_irq);
 		}
 
-		schedule_delayed_work(&usb_phy->id_work, msecs_to_jiffies(100));
+		ingenic_queue_detection(&usb_phy->id_work);
 	}
 
 	return 0;

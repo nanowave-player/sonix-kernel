@@ -18,6 +18,7 @@
 #include <linux/clk.h>
 #include <linux/spinlock.h>
 #include <linux/err.h>
+#include <linux/bitmap.h>
 #include <linux/platform_device.h>
 #include <linux/interrupt.h>
 #include <linux/mm.h>
@@ -132,33 +133,35 @@ EXPORT_SYMBOL_GPL(aic_set_rate);
  */
 int aic_clk_ctrl(struct device *aic, int stream, bool enable)
 {
-	struct ingenic_aic *ingenic_aic = dev_get_drvdata(aic);
-	int i;
+	struct ingenic_aic *ctrl = dev_get_drvdata(aic);
+	unsigned long enabled = 0;
+	int i, ret;
 
-	for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
-		if (ingenic_aic->priv[i].clk_mode == AIC_CLOCK_GATE) {
-			/* the AIC_STREAM_ and STREAM_ values are the same */
-			int mode = ingenic_aic->priv[i].stream_mode;
+	for (i = 0; ctrl->priv[i].clk_name; i++) {
+		struct clk *clk = ctrl->gates[i];
+		int mode = ctrl->priv[i].stream_mode;
 
-			if (stream != STREAM_COMMON &&
-			    mode != AIC_STREAM_COMMON && mode != stream)
-				continue;
-			if (!ingenic_aic->priv[i].is_bus_clk) {
-				struct clk *clk = devm_clk_get(
-					ingenic_aic->dev,
-					ingenic_aic->priv[i].clk_name);
-				if (IS_ERR(clk))
-					return PTR_ERR(clk);
-				if (enable)
-					clk_prepare_enable(clk);
-				else
-					clk_disable_unprepare(clk);
-				devm_clk_put(ingenic_aic->dev, clk);
-			}
+		if (!clk || ctrl->priv[i].is_bus_clk ||
+		    ctrl->priv[i].clk_mode != AIC_CLOCK_GATE ||
+		    (stream != STREAM_COMMON &&
+		     mode != AIC_STREAM_COMMON && mode != stream))
+			continue;
+		if (!enable) {
+			clk_disable_unprepare(clk);
+			continue;
 		}
+		ret = clk_prepare_enable(clk);
+		if (ret)
+			goto unwind;
+		enabled |= BIT(i);
 	}
-
 	return 0;
+
+unwind:
+	while (i--)
+		if (enabled & BIT(i))
+			clk_disable_unprepare(ctrl->gates[i]);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(aic_clk_ctrl);
 
@@ -226,7 +229,7 @@ static int ingenic_aic_probe(struct platform_device *pdev)
 	const struct of_device_id *match;
 	struct resource *res = NULL;
 	struct device_node *subdev_node = NULL;
-	int ret, nr_child, i = 0;
+	int ret, nr_child, i;
 
 	nr_child = of_get_child_count(pdev->dev.of_node);
 
@@ -256,35 +259,45 @@ static int ingenic_aic_probe(struct platform_device *pdev)
 	if (IS_ERR(ingenic_aic->vaddr_base))
 		return -ENOMEM;
 
-	for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
-		if (ingenic_aic->priv[i].clk_mode == AIC_CLOCK_GATE) {
-			if (ingenic_aic->priv[i].is_bus_clk) {
-				struct clk *clk = devm_clk_get(
-					ingenic_aic->dev,
-					ingenic_aic->priv[i].clk_name);
-				if (IS_ERR(clk))
-					return PTR_ERR(clk);
-				clk_prepare_enable(clk);
-			}
-		}
+	/* Resolve stream gates once. Clock references are device-managed,
+	 * enable counts still follow the lifetime of each PCM stream. */
+	for (i = 0; ingenic_aic->priv[i].clk_name; i++)
+		if (i >= BITS_PER_LONG)
+			return -E2BIG;
+	ingenic_aic->gates = devm_kcalloc(&pdev->dev, i, sizeof(struct clk *), GFP_KERNEL);
+	if (!ingenic_aic->gates)
+		return -ENOMEM;
 
-		if (ingenic_aic->priv[i].clk_mode == AIC_CLOCK_CE) {
-			struct clk *clk =
-				devm_clk_get(ingenic_aic->dev,
-					     ingenic_aic->priv[i].clk_name);
+	for (i = 0; ingenic_aic->priv[i].clk_name; i++) {
+		const struct ingenic_aic_priv *desc = &ingenic_aic->priv[i];
+
+		if (aic_clk_from_probe(desc)) {
+			struct clk *clk = devm_clk_get_enabled(&pdev->dev, desc->clk_name);
+
 			if (IS_ERR(clk))
 				return PTR_ERR(clk);
-			clk_prepare_enable(clk);
-		}
+			ingenic_aic->gates[i] = clk;
+		} else if (desc->clk_mode == AIC_CLOCK_GATE) {
+			struct clk *clk = devm_clk_get(&pdev->dev, desc->clk_name);
 
-		if (ingenic_aic->priv[i].clk_mode == AIC_CLOCK_MUX) {
-			struct clk *clk = devm_clk_get(
-				&pdev->dev, ingenic_aic->priv[i].clk_name);
 			if (IS_ERR(clk))
 				return PTR_ERR(clk);
-			clk_set_parent(
-				clk_get(NULL, ingenic_aic->priv[i].clk_name),
-				clk_get(NULL, ingenic_aic->priv[i].mux_select));
+			ingenic_aic->gates[i] = clk;
+		}
+
+		if (desc->clk_mode == AIC_CLOCK_MUX) {
+			struct clk *parent, *clk;
+
+			clk = devm_clk_get(&pdev->dev, desc->clk_name);
+			if (IS_ERR(clk))
+				return PTR_ERR(clk);
+			parent = clk_get(NULL, desc->mux_select);
+			if (IS_ERR(parent))
+				return PTR_ERR(parent);
+			ret = clk_set_parent(clk, parent);
+			clk_put(parent);
+			if (ret)
+				return ret;
 		}
 
 		if (ingenic_aic->priv[i].clk_mode == AIC_CLOCK_DIV) {
@@ -316,20 +329,29 @@ static int ingenic_aic_probe(struct platform_device *pdev)
 	spin_lock_init(&ingenic_aic->mode_lock);
 
 	ingenic_aic->irqno = platform_get_irq(pdev, 0);
-	if (ingenic_aic->irqno >= 0)
+	if (ingenic_aic->irqno >= 0) {
 		ret = devm_request_threaded_irq(&pdev->dev, ingenic_aic->irqno,
 						ingenic_aic_irq_handler,
 						ingenic_aic_irq_thread,
 						IRQF_SHARED, pdev->name,
 						(void *)ingenic_aic);
-	if (!ret)
-		dev_info(&pdev->dev, "register aic irq\n");
+		if (ret)
+			return ret;
+	} else if (ingenic_aic->irqno == -EPROBE_DEFER) {
+		return -EPROBE_DEFER;
+	}
 
 	platform_set_drvdata(pdev, (void *)ingenic_aic);
 
-	for_each_child_of_node(pdev->dev.of_node, subdev_node)
-		ingenic_aic->psubdev[i++] = of_platform_device_create(
-			subdev_node, NULL, &pdev->dev);
+	i = 0;
+	for_each_child_of_node(pdev->dev.of_node, subdev_node) {
+		struct platform_device *child;
+
+		child = of_platform_device_create(subdev_node, NULL, &pdev->dev);
+		if (child)
+			ingenic_aic->psubdev[i++] = child;
+	}
+	ingenic_aic->subdevs = i;
 
 	ret = ingenic_dma_pcm_register(&pdev->dev, NULL,
 				       ingenic_aic->ingenic_pcm);
@@ -338,17 +360,6 @@ static int ingenic_aic_probe(struct platform_device *pdev)
 
 		for (i = 0; i < ingenic_aic->subdevs; i++)
 			platform_device_unregister(ingenic_aic->psubdev[i]);
-
-		for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
-			if (aic_clk_from_probe(&ingenic_aic->priv[i])) {
-				struct clk *clk = devm_clk_get(
-					&pdev->dev,
-					ingenic_aic->priv[i].clk_name);
-				if (IS_ERR(clk))
-					return PTR_ERR(clk);
-				clk_disable_unprepare(clk);
-			}
-		}
 
 		return ret;
 	}
@@ -362,8 +373,6 @@ static void ingenic_aic_remove(struct platform_device *pdev)
 	struct ingenic_aic *ingenic_aic = platform_get_drvdata(pdev);
 	int i;
 
-	ingenic_dma_pcm_unregister(ingenic_aic->ingenic_pcm);
-
 	if (!ingenic_aic)
 		return;
 
@@ -371,16 +380,6 @@ static void ingenic_aic_remove(struct platform_device *pdev)
 		platform_device_unregister(ingenic_aic->psubdev[i]);
 
 	platform_set_drvdata(pdev, NULL);
-
-	for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
-		if (aic_clk_from_probe(&ingenic_aic->priv[i])) {
-			struct clk *clk = devm_clk_get(
-				&pdev->dev, ingenic_aic->priv[i].clk_name);
-			if (IS_ERR(clk))
-				continue;
-			clk_disable_unprepare(clk);
-		}
-	}
 }
 
 #ifdef CONFIG_PM
@@ -389,42 +388,28 @@ static int ingenic_aic_suspend(struct platform_device *pdev, pm_message_t state)
 	struct ingenic_aic *ingenic_aic = platform_get_drvdata(pdev);
 	int i;
 
-	for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
-		if (ingenic_aic->priv[i].clk_mode == AIC_CLOCK_GATE ||
-		    ingenic_aic->priv[i].clk_mode == AIC_CLOCK_CE) {
-			struct clk *clk = devm_clk_get(
-				&pdev->dev, ingenic_aic->priv[i].clk_name);
-			if (IS_ERR(clk))
-				return PTR_ERR(clk);
-			/* resume brings back these alone, not the idle gates */
-			if (__clk_is_enabled(clk)) {
-				clk_disable_unprepare(clk);
-				ingenic_aic->suspend_off |= BIT(i);
-			}
-			devm_clk_put(&pdev->dev, clk);
+	for (i = 0; ingenic_aic->priv[i].clk_name; i++) {
+		struct clk *clk = ingenic_aic->gates[i];
+
+		if (clk && __clk_is_enabled(clk)) {
+			clk_disable_unprepare(clk);
+			ingenic_aic->suspend_off |= BIT(i);
 		}
 	}
-
 	return 0;
 }
 
 static int ingenic_aic_resume(struct platform_device *pdev)
 {
-	struct ingenic_aic *ingenic_aic = platform_get_drvdata(pdev);
-	int i;
+	struct ingenic_aic *ctrl = platform_get_drvdata(pdev);
+	int i, ret;
 
-	for (i = 0; ingenic_aic->priv[i].clk_name != NULL; i++) {
-		if (ingenic_aic->suspend_off & BIT(i)) {
-			struct clk *clk = devm_clk_get(
-				&pdev->dev, ingenic_aic->priv[i].clk_name);
-			if (IS_ERR(clk))
-				return PTR_ERR(clk);
-			clk_prepare_enable(clk);
-			devm_clk_put(&pdev->dev, clk);
-		}
+	for_each_set_bit(i, &ctrl->suspend_off, BITS_PER_LONG) {
+		ret = clk_prepare_enable(ctrl->gates[i]);
+		if (ret)
+			return ret;
+		ctrl->suspend_off &= ~BIT(i);
 	}
-	ingenic_aic->suspend_off = 0;
-
 	return 0;
 }
 #endif

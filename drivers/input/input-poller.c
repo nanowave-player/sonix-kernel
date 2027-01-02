@@ -16,6 +16,7 @@
 struct input_dev_poller {
 	void (*poll)(struct input_dev *dev);
 
+	bool align_poll;
 	unsigned int poll_interval; /* msec */
 	unsigned int poll_interval_max; /* msec */
 	unsigned int poll_interval_min; /* msec */
@@ -31,6 +32,8 @@ static void input_dev_poller_queue_work(struct input_dev_poller *poller)
 	delay = msecs_to_jiffies(poller->poll_interval);
 	if (delay >= HZ)
 		delay = round_jiffies_relative(delay);
+	else if (delay && poller->align_poll)
+		delay -= jiffies % delay;
 
 	queue_delayed_work(system_freezable_wq, &poller->work, delay);
 }
@@ -102,6 +105,15 @@ static bool input_dev_ensure_poller(struct input_dev *dev)
 
 	return true;
 }
+
+/* Called by the poll callback to align idle scans to interval boundaries.
+ * Timing-sensitive scans continue to use their full relative interval. */
+void input_set_poll_aligned(struct input_dev *dev, bool aligned)
+{
+	if (input_dev_ensure_poller(dev))
+		dev->poller->align_poll = aligned;
+}
+EXPORT_SYMBOL_GPL(input_set_poll_aligned);
 
 void input_set_poll_interval(struct input_dev *dev, unsigned int interval)
 {

@@ -403,11 +403,16 @@ static void hiby_r1_quiet(void *data)
 				      CS43131_PCM_MUTE);
 	snd_soc_component_update_bits(codec, CS43131_DSD_PATH_CTL_1, CS43131_DSD_MUTE,
 				      CS43131_DSD_MUTE);
-	r1->quieted = true;
+	WRITE_ONCE(r1->quieted, true);
 	mutex_unlock(&r1->lock);
 	msleep(10);
 
 	mutex_lock(&r1->lock);
+	/* A START during the mute ramp may already have restored playback. */
+	if (!r1->quieted) {
+		mutex_unlock(&r1->lock);
+		return;
+	}
 	pwdn = snd_soc_component_read(codec, CS43131_PWDN_CTL);
 	if (!(pwdn & CS43131_PDN_HP))
 		snd_soc_component_update_bits(codec, CS43131_PWDN_CTL, CS43131_PDN_HP,
@@ -455,7 +460,7 @@ static void hiby_r1_wake_fn(struct work_struct *work)
 	snd_soc_component_update_bits(codec, CS43131_PCM_PATH_CTL_1, CS43131_PCM_MUTE, 0);
 	if (r1->dop_running)
 		snd_soc_component_update_bits(codec, CS43131_DSD_PATH_CTL_1, CS43131_DSD_MUTE, 0);
-	r1->quieted = false;
+	WRITE_ONCE(r1->quieted, false);
 	if (READ_ONCE(trace))
 		dev_info(codec->dev, "trace: wake, %s, unmuted after %lld us\n",
 			 amp ? "amplifier up" : "amplifier was on", ktime_us_delta(ktime_get(), t0));
@@ -468,7 +473,8 @@ static void hiby_r1_wake(void *data)
 {
 	struct hiby_r1 *r1 = data;
 
-	schedule_work(&r1->wake_work);
+	if (READ_ONCE(r1->quieted))
+		schedule_work(&r1->wake_work);
 }
 
 // Asked at the STOP: a DoP stream is not faded into zeros, which on the DSD

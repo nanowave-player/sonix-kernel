@@ -408,6 +408,7 @@ void input_reset_device(struct input_dev *);
 
 int input_setup_polling(struct input_dev *dev,
 			void (*poll_fn)(struct input_dev *dev));
+void input_set_poll_aligned(struct input_dev *dev, bool aligned);
 void input_set_poll_interval(struct input_dev *dev, unsigned int interval);
 void input_set_min_poll_interval(struct input_dev *dev, unsigned int interval);
 void input_set_max_poll_interval(struct input_dev *dev, unsigned int interval);

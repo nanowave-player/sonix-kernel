@@ -1033,8 +1033,9 @@ static struct snd_soc_component_driver ingenic_pcm_platform_component = {
 	.pcm_free = ingenic_pcm_free,
 };
 
-static void ingenic_pcm_release_dma_channel(struct ingenic_dma_pcm *ingenic_pcm)
+static void ingenic_pcm_release_dma_channel(void *data)
 {
+	struct ingenic_dma_pcm *ingenic_pcm = data;
 	int i;
 
 	for (i = SNDRV_PCM_STREAM_PLAYBACK; i <= SNDRV_PCM_STREAM_CAPTURE;
@@ -1061,6 +1062,12 @@ int ingenic_dma_pcm_register(struct device *dev,
 		devm_kzalloc(dev, sizeof(struct ingenic_dma_pcm), GFP_KERNEL);
 	if (!ingenic_pcm)
 		return -ENOMEM;
+
+	/* Release channels after the managed component is unregistered, but
+	 * before its backing allocation goes away, including deferred probe. */
+	ret = devm_add_action_or_reset(dev, ingenic_pcm_release_dma_channel, ingenic_pcm);
+	if (ret)
+		return ret;
 
 	if (config && config->pcm_hardware)
 		ingenic_pcm->hardware = config->pcm_hardware;
@@ -1094,8 +1101,7 @@ int ingenic_dma_pcm_register(struct device *dev,
 
 	ret = devm_snd_soc_register_component(dev, &ingenic_pcm->dai, NULL, 0);
 	if (ret) {
-		ingenic_pcm_release_dma_channel(ingenic_pcm);
-		dev_err(dev, "Failed to register platfrom\n");
+		dev_err(dev, "Failed to register platform\n");
 		return ret;
 	}
 	dev_info(dev, "Audio dma platfrom probe success\n");
@@ -1105,8 +1111,7 @@ EXPORT_SYMBOL_GPL(ingenic_dma_pcm_register);
 
 void ingenic_dma_pcm_unregister(struct ingenic_dma_pcm *ingenic_pcm)
 {
-	ingenic_pcm_release_dma_channel(ingenic_pcm);
-	kfree(ingenic_pcm);
+	/* Legacy entry point. The registering device owns all resources. */
 }
 EXPORT_SYMBOL_GPL(ingenic_dma_pcm_unregister);
 

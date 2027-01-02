@@ -21,6 +21,7 @@
 #include <linux/regmap.h>
 #include <linux/time.h>
 #include <linux/workqueue.h>
+#include <linux/timer.h>
 #include <linux/devm-helpers.h>
 
 #define CW2015_SIZE_BATINFO		64
@@ -645,6 +646,7 @@ static void cw_bat_work(struct work_struct *work)
 	struct delayed_work *delay_work;
 	struct cw_battery *cw_bat;
 	int ret;
+	unsigned long delay;
 	unsigned int reg_val;
 
 	delay_work = to_delayed_work(work);
@@ -676,9 +678,12 @@ static void cw_bat_work(struct work_struct *work)
 		power_supply_changed(cw_bat->rk_bat);
 	cw_bat->battery_changed = false;
 
-	queue_delayed_work(cw_bat->battery_workqueue,
-			   &cw_bat->battery_delay_work,
-			   msecs_to_jiffies(cw_bat->poll_interval_ms));
+	/* Share whole-second wakeups with the settled R1 AXP2101 poll.
+	 * Initial probe and resume snapshots stay immediate. */
+	delay = msecs_to_jiffies(cw_bat->poll_interval_ms);
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1) && cw_bat->hiby_soc && delay >= HZ)
+		delay = round_jiffies_relative(delay);
+	queue_delayed_work(cw_bat->battery_workqueue, &cw_bat->battery_delay_work, delay);
 }
 
 static bool cw_battery_valid_time_to_empty(struct cw_battery *cw_bat)

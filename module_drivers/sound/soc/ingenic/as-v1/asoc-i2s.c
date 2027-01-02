@@ -214,6 +214,7 @@ static int ingenic_i2s_startup(struct snd_pcm_substream *substream,
 	struct ingenic_i2s *ingenic_i2s = dev_get_drvdata(dai->dev);
 	struct device *aic = ingenic_i2s->aic;
 	enum aic_mode work_mode = AIC_I2S_MODE;
+	int ret;
 
 	I2S_DEBUG_MSG("enter %s, substream = %s\n", __func__,
 	              (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) ? "playback" : "capture");
@@ -223,6 +224,13 @@ static int ingenic_i2s_startup(struct snd_pcm_substream *substream,
 		dev_warn(ingenic_i2s->aic, "Aic now is working on %s mode, open i2s mode failed\n",
 		         aic_work_mode_str(work_mode));
 		return -EBUSY;
+	}
+
+	ret = aic_clk_ctrl(aic, ingenic_i2s_stream(substream), true);
+	if (ret) {
+		if (!ingenic_i2s->i2s_mode)
+			aic_set_work_mode(aic, AIC_I2S_MODE, false);
+		return ret;
 	}
 
 	if (!ingenic_i2s->i2s_mode) {
@@ -252,7 +260,6 @@ static int ingenic_i2s_startup(struct snd_pcm_substream *substream,
 		ingenic_i2s->i2s_mode |= I2S_READ;
 	}
 
-	aic_clk_ctrl(aic, ingenic_i2s_stream(substream), true);
 	return 0;
 }
 
@@ -472,6 +479,7 @@ static int ingenic_i2s_probe(struct snd_soc_dai *dai)
 {
 	struct ingenic_i2s *ingenic_i2s = dev_get_drvdata(dai->dev);
 	struct device *aic = ingenic_i2s->aic;
+	int ret;
 
 	ingenic_i2s->playback_dma_data.addr = ingenic_i2s->dma_base + AICDR;
 	ingenic_i2s->playback_dma_data.fifo_size = I2S_TFIFO_DEPTH;
@@ -481,7 +489,9 @@ static int ingenic_i2s_probe(struct snd_soc_dai *dai)
 	snd_soc_dai_init_dma_data(dai, &ingenic_i2s->playback_dma_data,
 	                          &ingenic_i2s->capture_dma_data);
 
-	aic_clk_ctrl(aic, STREAM_COMMON, true);
+	ret = aic_clk_ctrl(aic, STREAM_COMMON, true);
+	if (ret)
+		return ret;
 	__aic_reset(aic);
 	udelay(1);
 

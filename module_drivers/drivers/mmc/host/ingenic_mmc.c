@@ -1068,7 +1068,7 @@ static void ingenic_mmc_detect(struct timer_list *t)
  */
 int ingenic_mmc_manual_detect(int index, int on)
 {
-	struct ingenic_mmc_host *host;
+	struct ingenic_mmc_host *host = NULL;
 	struct list_head *pos;
 
 	list_for_each(pos, &manual_list) {
@@ -1080,7 +1080,7 @@ int ingenic_mmc_manual_detect(int index, int on)
 
 	if (!host) {
 		printk("no manual card detect\n");
-		return -1;
+		return -ENODEV;
 	}
 
 	if (on) {
@@ -1110,7 +1110,7 @@ EXPORT_SYMBOL(ingenic_mmc_manual_detect);
  */
 int ingenic_mmc_clk_ctrl(int index, int on)
 {
-	struct ingenic_mmc_host *host;
+	struct ingenic_mmc_host *host = NULL;
 	struct list_head *pos;
 
 #ifdef CLK_CTRL
@@ -1123,7 +1123,7 @@ int ingenic_mmc_clk_ctrl(int index, int on)
 
 	if (!host) {
 		printk("no manual card detect\n");
-		return -1;
+		return -ENODEV;
 	}
 	ingenic_mmc_clk_onoff(host, on);
 #endif

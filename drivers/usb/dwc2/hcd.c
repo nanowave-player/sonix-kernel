@@ -10,6 +10,7 @@
  * API
  */
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/spinlock.h>
 #include <linux/interrupt.h>
@@ -5212,7 +5213,10 @@ int dwc2_hcd_init(struct dwc2_hsotg *hsotg)
 
 	/* Create new workqueue and init work */
 	retval = -ENOMEM;
-	hsotg->wq_otg = alloc_ordered_workqueue("dwc2", 0);
+	/* R1 routes ID changes through DWC2, without PHY GPIOs. Drain
+	 * role work before the PHY sleeps and defer new events until thaw. */
+	hsotg->wq_otg = alloc_ordered_workqueue("dwc2",
+			of_machine_is_compatible("hiby,r1") ? WQ_FREEZABLE : 0);
 	if (!hsotg->wq_otg) {
 		dev_err(hsotg->dev, "Failed to create workqueue\n");
 		goto error2;

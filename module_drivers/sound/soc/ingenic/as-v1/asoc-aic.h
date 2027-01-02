@@ -69,6 +69,7 @@ struct ingenic_aic {
 	/* for clock */
 	const struct ingenic_aic_priv *priv;
 	struct clk *clk;
+	struct clk **gates; /* indexed like priv, NULL for dividers and muxes */
 	struct clk *clk_t;
 	struct clk *clk_r;
 	int rate;

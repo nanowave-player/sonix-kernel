@@ -150,14 +150,15 @@ static int hiby_bt_wifi_set(struct hiby_bt_power *bt, bool on);
 static int hiby_bt_probe_vendor(struct hiby_bt_power *bt)
 {
 	bool had_pin = bt->wl_reg_on;
-	int vendor;
+	int vendor, ret;
 
 	if (bt->wifi_on || bt->sdio_index < 0 ||
-	    !of_property_present(bt->dev->of_node, "wifi-reg-on-gpios") ||
-	    hiby_bt_wifi_set(bt, true))
+	    !of_property_present(bt->dev->of_node, "wifi-reg-on-gpios"))
 		return -ENODEV;
-	vendor = hiby_bt_read_vendor(bt);
-	hiby_bt_wifi_set(bt, false);
+	ret = hiby_bt_wifi_set(bt, true);
+	vendor = ret ?: hiby_bt_read_vendor(bt);
+	if (!ret)
+		hiby_bt_wifi_set(bt, false);
 	if (!had_pin && bt->wl_reg_on) {
 		gpiod_put(bt->wl_reg_on);
 		bt->wl_reg_on = NULL;
@@ -223,6 +224,9 @@ static void hiby_bt_allow_removal(struct hiby_bt_power *bt)
 
 static int hiby_bt_wifi_set(struct hiby_bt_power *bt, bool on)
 {
+	int ret;
+
+	lockdep_assert_held(&bt->lock);
 	if (on == bt->wifi_on)
 		return 0;
 
@@ -243,18 +247,27 @@ static int hiby_bt_wifi_set(struct hiby_bt_power *bt, bool on)
 		msleep(100);
 		gpiod_set_value_cansleep(bt->wl_reg_on, 1);
 		msleep(100);
-		ingenic_mmc_manual_detect(bt->sdio_index, 1);
-		if (!hiby_bt_wait_card(bt, true))
-			dev_warn(bt->dev, "no SDIO card after power on\n");
+		ret = ingenic_mmc_manual_detect(bt->sdio_index, 1);
+		if (!ret && hiby_bt_wait_card(bt, true)) {
+			WRITE_ONCE(bt->wifi_on, true);
+			return 0;
+		}
+		/* Undo an incomplete enumeration before releasing WL_REG_ON. */
+		if (!ret)
+			ret = -ETIMEDOUT;
+		dev_warn(bt->dev, "SDIO power-on failed: %d\n", ret);
 	} else {
-		hiby_bt_allow_removal(bt);
-		ingenic_mmc_manual_detect(bt->sdio_index, 0);
-		if (!hiby_bt_wait_card(bt, false))
-			dev_warn(bt->dev, "the SDIO card is still there\n");
-		gpiod_set_value_cansleep(bt->wl_reg_on, 0);
+		ret = 0;
 	}
-	bt->wifi_on = on;
-	return 0;
+
+	hiby_bt_allow_removal(bt);
+	if (ingenic_mmc_manual_detect(bt->sdio_index, 0))
+		ret = ret ?: -ENODEV;
+	else if (!hiby_bt_wait_card(bt, false))
+		ret = ret ?: -ETIMEDOUT;
+	gpiod_set_value_cansleep(bt->wl_reg_on, 0);
+	WRITE_ONCE(bt->wifi_on, false);
+	return ret;
 }
 
 static ssize_t wifi_power_show(struct device *dev, struct device_attribute *attr, char *buf)

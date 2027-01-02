@@ -68,7 +68,7 @@
 // The state is polled every 500 ms, as on 4.4. With an interrupt, the PMIC
 // signals VBUS coming and going, which runs the poll at once, VBUS is read
 // only for 5 s from then, and the poll slows to every 10 s once it has nothing to settle
-// (see axp_poll_ms()):
+// (see axp_poll_delay()):
 //
 //   interrupts = <...>             the IRQ pin (open drain, low active; use
 //                                  a falling edge: it is cleared over I2C,
@@ -95,6 +95,7 @@
 // is written at shutdown.
 
 #include <linux/r1_resume_trace.h>
+#include <linux/timer.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
@@ -1365,18 +1366,20 @@ static int axp_check_vbus(struct axp2101 *axp)
 // gauge started after one came.
 // POLL_SLOW_MS otherwise: VBUS comes in by the interrupt, the rest (charging
 // done, the hold) is not in a hurry.
-static unsigned int axp_poll_ms(struct axp2101 *axp)
+static unsigned long axp_poll_delay(struct axp2101 *axp)
 {
 	if (!axp->has_irq || READ_ONCE(axp->irq_fault) || READ_ONCE(axp->vbus_reads))
-		return POLL_MS;
+		return msecs_to_jiffies(POLL_MS);
 	if (axp->usb_online && axp->plug_count < PLUG_SETTLE)
-		return POLL_MS;
+		return msecs_to_jiffies(POLL_MS);
 	if (!axp->present || !axp->gauge_ok)
-		return POLL_MS;
-	return POLL_SLOW_MS;
+		return msecs_to_jiffies(POLL_MS);
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1))
+		return round_jiffies_relative(msecs_to_jiffies(POLL_SLOW_MS));
+	return msecs_to_jiffies(POLL_SLOW_MS);
 }
 
-// The battery check, every axp_poll_ms(): the charger state and
+// The battery check, every axp_poll_delay(): the charger state and
 // whether a battery is there: three battery voltages of 2 V or more in a row
 // (chip 0x47), or REG00h bit 3 (chip 0x4a). A battery coming or going resets
 // the gauge, turns CHGLED on or off and restarts the second the gauge needs
@@ -1446,7 +1449,7 @@ static void axp_battery_check(struct work_struct *work)
 	axp_hold_check(axp);
 
 requeue:
-	queue_delayed_work(system_freezable_wq, &axp->work, msecs_to_jiffies(axp_poll_ms(axp)));
+	queue_delayed_work(system_freezable_wq, &axp->work, axp_poll_delay(axp));
 }
 
 // Writes LEN registers from REG one at a time, as axp_read() reads them: a

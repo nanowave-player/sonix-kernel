@@ -116,6 +116,10 @@ static void hiby_adc_keys_poll(struct input_dev *input)
 		kbd->skip = false;
 		idx = -1;
 	}
+	/* Match the jack/remote idle grid without shortening a click window. */
+	if (IS_ENABLED(CONFIG_DT_HIBY_R1))
+		input_set_poll_aligned(input, idx < 0 && kbd->last < 0 &&
+				       !READ_ONCE(kbd->click_pending));
 	if (idx == kbd->last)
 		return;
 

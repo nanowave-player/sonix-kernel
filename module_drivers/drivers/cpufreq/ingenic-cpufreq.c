@@ -208,12 +208,17 @@ static int ingenic_cpufreq_target(struct cpufreq_policy *policy, unsigned int in
 	mutex_lock(&ingenic_cpufreq->mutex);
 	freq_new = freq_table[index].frequency * 1000UL;
 	freq_old = clk_get_rate(policy->clk);
-	if (freq_old == freq_new)
-		goto out;
-
 	parent = freq_table[index].driver_data == PARENT_MPLL ?
 		 ingenic_cpufreq->mclk : ingenic_cpufreq->sclka;
 	clk_cpu_l2c = ingenic_cpufreq_div(freq_new);
+	/* On X1600 even a corrective mux switch may hang the SoC. */
+	if (ingenic_cpufreq->apll_only &&
+	    !clk_is_match(clk_get_parent(ingenic_cpufreq->mux), parent)) {
+		ret = -EIO;
+		goto failed;
+	}
+	if (freq_old == freq_new && clk_is_match(clk_get_parent(ingenic_cpufreq->mux), parent))
+		goto out;
 
 	if (freq_new > freq_old) {
 		ret = ingenic_cpufreq_set_voltage(freq_new);
@@ -226,25 +231,42 @@ static int ingenic_cpufreq_target(struct cpufreq_policy *policy, unsigned int in
 	 * switch the mux, then set the final divider: the CPU never runs
 	 * far above the target while the parent changes.
 	 */
-	clk_set_rate(clk_cpu_l2c, freq_new);
+	ret = clk_set_rate(clk_cpu_l2c, freq_new);
+	if (ret)
+		goto failed;
 	if (!clk_is_match(clk_get_parent(ingenic_cpufreq->mux), parent)) {
+		if (ingenic_cpufreq->apll_only) {
+			ret = -EIO;
+			goto failed;
+		}
 		r1_pm_trace("mux switch target=%lu parent=%u", freq_new,
 			    (unsigned int)freq_table[index].driver_data);
-		clk_set_parent(ingenic_cpufreq->mux, parent);
+		ret = clk_set_parent(ingenic_cpufreq->mux, parent);
 		r1_clock_trace("mux");
+		if (ret)
+			goto failed;
+		ret = clk_set_rate(clk_cpu_l2c, freq_new);
+		if (ret)
+			goto failed;
 	}
-	clk_set_rate(clk_cpu_l2c, freq_new);
-
-	if (freq_new < freq_old)
-		ingenic_cpufreq_set_voltage(freq_new);
-
-	policy->clk = clk_cpu_l2c;
 
 	freq_now = clk_get_rate(clk_cpu_l2c);
-	r1_event(7, "cpu old=%lu target=%lu actual=%lu", (unsigned long)freq_old, (unsigned long)freq_new, (unsigned long)freq_now);
-	if (freq_now != freq_new)
-		dev_warn(ingenic_cpufreq->dev, "%lu -> %lu kHz gave %lu kHz\n",
-			 freq_old / 1000, freq_new / 1000, freq_now / 1000);
+	r1_event(7, "cpu old=%lu target=%lu actual=%lu", freq_old, freq_new, freq_now);
+	if (freq_now != freq_new || !clk_is_match(clk_get_parent(ingenic_cpufreq->mux), parent)) {
+		ret = -EIO;
+		goto failed;
+	}
+
+	policy->clk = clk_cpu_l2c;
+	/* Never lower voltage after an incomplete rate transition. */
+	if (freq_new < freq_old)
+		ingenic_cpufreq_set_voltage(freq_new);
+	goto out;
+
+failed:
+	dev_err_ratelimited(ingenic_cpufreq->dev,
+			    "CPU clock %lu -> %lu Hz failed (%d), read back %lu Hz\n",
+			    freq_old, freq_new, ret, clk_get_rate(clk_cpu_l2c));
 out:
 	mutex_unlock(&ingenic_cpufreq->mutex);
 	return ret;
