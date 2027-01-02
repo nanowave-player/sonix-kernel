@@ -494,6 +494,7 @@ struct axp2101 {
 	struct power_supply *usb;
 
 	struct delayed_work work;
+	bool irq_fault;		// keep sampling until IRQ setup succeeds again
 	bool has_irq;			// the VBUS interrupt: the poll may slow down
 	unsigned int vbus_reads;	// polls left that read VBUS since it fired
 	int present;			// a battery is there
@@ -1326,7 +1327,7 @@ static int axp_check_vbus(struct axp2101 *axp)
 	int sample = -ENODATA;
 	u8 status, online = axp->usb_online;
 
-	if (!axp->has_irq || reads) {
+	if (!axp->has_irq || READ_ONCE(axp->irq_fault) || reads) {
 		// One less, unless the interrupt has just set them again.
 		if (reads)
 			cmpxchg(&axp->vbus_reads, reads, reads - 1);
@@ -1366,7 +1367,7 @@ static int axp_check_vbus(struct axp2101 *axp)
 // done, the hold) is not in a hurry.
 static unsigned int axp_poll_ms(struct axp2101 *axp)
 {
-	if (!axp->has_irq || READ_ONCE(axp->vbus_reads))
+	if (!axp->has_irq || READ_ONCE(axp->irq_fault) || READ_ONCE(axp->vbus_reads))
 		return POLL_MS;
 	if (axp->usb_online && axp->plug_count < PLUG_SETTLE)
 		return POLL_MS;
@@ -1471,18 +1472,24 @@ static irqreturn_t axp2101_irq(int irq, void *data)
 {
 	struct axp2101 *axp = data;
 	u8 status[3], events = 0;
-	int i;
+	int i, ret = 0;
 
 	for (i = 0; i < 4; i++) {
-		if (axp_read(axp, AXP_IRQ_STATUS0, status, sizeof(status)) < 0)
+		ret = axp_read(axp, AXP_IRQ_STATUS0, status, sizeof(status));
+		if (ret)
 			break;
 		if (!(status[0] | status[1] | status[2]))
 			break;
 		events |= status[1] & (IRQ1_VBUS_INSERT | IRQ1_VBUS_REMOVE);
-		if (axp_write(axp, AXP_IRQ_STATUS0, status, sizeof(status)) < 0)
+		ret = axp_write(axp, AXP_IRQ_STATUS0, status, sizeof(status));
+		if (ret)
 			break;
 	}
 
+	if (ret || i == 4) {
+		WRITE_ONCE(axp->irq_fault, true);
+		dev_warn_ratelimited(axp->dev, "VBUS IRQ not drained, polling until resume\n");
+	}
 	WRITE_ONCE(axp->vbus_reads, VBUS_READS);
 	if (events) {
 		r1_min("vbus irq insert=%d remove=%d", !!(events & IRQ1_VBUS_INSERT),
@@ -1500,8 +1507,14 @@ static void axp2101_setup_irq(struct axp2101 *axp)
 	static const u8 enable[3] = { 0, IRQ1_VBUS_INSERT | IRQ1_VBUS_REMOVE, 0 };
 	static const u8 clear[3] = { 0xff, 0xff, 0xff };
 
-	axp_write(axp, AXP_IRQ_EN0, enable, sizeof(enable));
-	axp_write(axp, AXP_IRQ_STATUS0, clear, sizeof(clear));
+	int ret;
+
+	ret = axp_write(axp, AXP_IRQ_EN0, enable, sizeof(enable));
+	if (!ret)
+		ret = axp_write(axp, AXP_IRQ_STATUS0, clear, sizeof(clear));
+	WRITE_ONCE(axp->irq_fault, ret != 0);
+	if (ret)
+		dev_warn(axp->dev, "VBUS IRQ setup failed (%d), polling\n", ret);
 }
 
 // Turns charging on again if charge_control_limit_max had it off.
@@ -1728,8 +1741,18 @@ static void axp_load_target(struct axp2101 *axp)
  */
 static int axp2101_dcdc3_write(struct axp2101 *axp, bool pwm)
 {
-	return regmap_update_bits(axp->regmap, AXP_DCDC_PWM, BIT(4),
-				  pwm ? BIT(4) : 0);
+	unsigned int value;
+	int ret;
+
+	lockdep_assert_held(&axp->lock);
+	ret = regmap_update_bits(axp->regmap, AXP_DCDC_PWM, BIT(4),
+				 pwm ? BIT(4) : 0);
+	if (ret)
+		return ret;
+	ret = regmap_read(axp->regmap, AXP_DCDC_PWM, &value);
+	if (ret)
+		return ret;
+	return !!(value & BIT(4)) == pwm ? 0 : -EIO;
 }
 
 static void axp2101_set_dcdc3_mode(struct axp2101 *axp)
@@ -1864,7 +1887,6 @@ static int axp2101_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(dev, axp2101_cancel_work, axp);
 	if (ret)
 		return ret;
-	queue_delayed_work(system_freezable_wq, &axp->work, msecs_to_jiffies(POLL_MS));
 
 	if (client->irq > 0) {
 		axp->vbus_reads = VBUS_READS;	// the state at probe
@@ -1875,6 +1897,9 @@ static int axp2101_probe(struct i2c_client *client)
 		if (ret)
 			return dev_err_probe(dev, ret, "IRQ %d not requested\n", client->irq);
 	}
+
+	/* Both the first snapshot and resume use the same settling window. */
+	mod_delayed_work(system_freezable_wq, &axp->work, 0);
 
 	// Before the SoC's own power off (the RTC's hibernate), which would
 	// leave the PMIC on.
@@ -1933,11 +1958,11 @@ static int axp2101_suspend(struct device *dev)
 {
 	struct axp2101 *axp = dev_get_drvdata(dev);
 
-	mutex_lock(&axp->lock);
-	if (axp->dcdc3_pwm)
-		axp2101_dcdc3_write(axp, false);
-	mutex_unlock(&axp->lock);
 	cancel_delayed_work_sync(&axp->work);
+	mutex_lock(&axp->lock);
+	if (axp->dcdc3_pwm && axp2101_dcdc3_write(axp, false))
+		dev_warn(dev, "could not verify DCDC3 auto mode for suspend\n");
+	mutex_unlock(&axp->lock);
 #ifdef CONFIG_SONIX_RESUME_DEBUG
 	axp_resume_rails(axp, "suspend");
 #endif
@@ -1963,8 +1988,12 @@ static int axp2101_resume(struct device *dev)
 	}
 
 	// A status the interrupt could not clear keeps the pin low: no edge.
-	if (client->irq > 0)
+	if (client->irq > 0) {
+		/* Do not race the threaded handler on the W1C status registers. */
+		disable_irq(client->irq);
 		axp2101_setup_irq(axp);
+		enable_irq(client->irq);
+	}
 	axp2101_set_dcdc3_mode(axp);
 #ifdef CONFIG_SONIX_RESUME_DEBUG
 	axp_resume_rails(axp, "resume");

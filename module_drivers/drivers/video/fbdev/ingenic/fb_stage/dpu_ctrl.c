@@ -891,7 +891,7 @@ static int wait_dc_state(struct dpu_ctrl *dctrl, uint32_t state, uint32_t flag)
 	if (timeout <= 0) {
 		printk("LCD wait state timeout! state = 0x%08x, DC_ST = 0x%08lx\n",
 		       state, reg_read(dctrl, DC_ST));
-		return -1;
+		return -ETIMEDOUT;
 	}
 
 	return 0;
@@ -1482,7 +1482,7 @@ int dpu_ctrl_rdma_stop(struct dpu_ctrl *dctrl, enum stop_mode mode)
 
 	if (mode == QCK_STOP) {
 		reg_write(dctrl, DC_CTRL, DC_QCK_STP_RDMA);
-		wait_dc_state(dctrl, DC_SRD_WORKING, 0);
+		return wait_dc_state(dctrl, DC_SRD_WORKING, 0);
 	} else {
 		dctrl->srd_stopped = 0;
 		reg_write(dctrl, DC_CTRL, DC_GEN_STP_RDMA);
@@ -2148,8 +2148,8 @@ int dpu_ctrl_comp_stop(struct dpu_ctrl *dctrl, enum stop_mode mode)
 
 	if (mode == QCK_STOP) {
 		reg_write(dctrl, DC_CTRL, DC_QCK_STP_CMP);
-		wait_dc_state(dctrl, DC_DIRECT_WORKING | DC_WRBK_WORKING, 0);
-		dctrl->comp_stopped = 1;
+		ret = wait_dc_state(dctrl, DC_DIRECT_WORKING | DC_WRBK_WORKING, 0);
+		dctrl->comp_stopped = !ret;
 	} else {
 		dctrl->comp_stopped = 0;
 		reg_write(dctrl, DC_CTRL, DC_GEN_STP_CMP);
@@ -2159,6 +2159,9 @@ int dpu_ctrl_comp_stop(struct dpu_ctrl *dctrl, enum stop_mode mode)
 		if (ret == 0) {
 			dev_err(dctrl->dev,
 				"dpu composer gen stop timeout!!!\n");
+			ret = -ETIMEDOUT;
+		} else if (ret > 0) {
+			ret = 0;
 		}
 	}
 #ifdef CONFIG_MMU_NOTIFIER
@@ -2166,7 +2169,7 @@ int dpu_ctrl_comp_stop(struct dpu_ctrl *dctrl, enum stop_mode mode)
 #endif
 	dctrl->comp_fps = 0;
 
-	return ret > 0 ? 0 : -EINVAL;
+	return ret;
 }
 
 /* 1. slcd/tft 接口初始化.
@@ -2579,21 +2582,35 @@ int dpu_ctrl_resume(struct dpu_ctrl *dctrl)
 						       FB_BLANK_UNBLANK);
 	}
 
-	r1_display_call(R1_DPU, "dpu rdma_stop", dpu_ctrl_rdma_stop(dctrl, QCK_STOP));
-	r1_display_call(R1_DPU, "dpu comp_stop", dpu_ctrl_comp_stop(dctrl, QCK_STOP));
-
-	//TODO: lock??
-	r1_display_call(R1_DPU, "dpu setup", dpu_ctrl_setup(dctrl));
+	r1_display_call(R1_DPU, "dpu rdma_stop", ret = dpu_ctrl_rdma_stop(dctrl, QCK_STOP));
+	if (ret)
+		goto disable_clocks;
+	r1_display_call(R1_DPU, "dpu comp_stop", ret = dpu_ctrl_comp_stop(dctrl, QCK_STOP));
+	if (ret)
+		goto disable_clocks;
+	r1_display_call(R1_DPU, "dpu setup", ret = dpu_ctrl_setup(dctrl));
+	if (ret)
+		goto disable_clocks;
 
 	if (dctrl->chan == DATA_CH_RDMA) {
-		r1_display_call(R1_DPU, "dpu rdma_setup", dpu_ctrl_rdma_setup(dctrl, &dctrl->rdma_info));
-		r1_display_call(R1_DPU, "dpu rdma_start", dpu_ctrl_rdma_start(dctrl));
+		r1_display_call(R1_DPU, "dpu rdma_setup",
+				ret = dpu_ctrl_rdma_setup(dctrl, &dctrl->rdma_info));
+		if (!ret)
+			r1_display_call(R1_DPU, "dpu rdma_start", ret = dpu_ctrl_rdma_start(dctrl));
 	} else {
-		r1_display_call(R1_DPU, "dpu comp_setup", dpu_ctrl_comp_setup(dctrl, &dctrl->comp_info));
-		r1_display_call(R1_DPU, "dpu comp_start", dpu_ctrl_comp_start(dctrl, 0));
+		r1_display_call(R1_DPU, "dpu comp_setup",
+				ret = dpu_ctrl_comp_setup(dctrl, &dctrl->comp_info));
+		if (!ret)
+			r1_display_call(R1_DPU, "dpu comp_start", ret = dpu_ctrl_comp_start(dctrl, 0));
 	}
+	if (!ret)
+		return 0;
 
-	return 0;
+disable_clocks:
+	dev_err(dctrl->dev, "display resume failed: %d\n", ret);
+	clk_disable_unprepare(dctrl->clk);
+	clk_disable_unprepare(dctrl->pclk);
+	return ret;
 }
 
 static void ingenic_dsi_worker(struct work_struct *work)

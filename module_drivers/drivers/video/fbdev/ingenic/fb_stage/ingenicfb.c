@@ -965,8 +965,11 @@ static int ingenicfb_blank(int blank_mode, struct fb_info *info)
 	}
 
 	r1_event(R1_DPU, "display controller rc=%d", ret);
-	if (!off && !ret && panel_hook)
-		panel->ops->blank(panel, blank_mode);
+	if (!off && !ret && panel_hook) {
+		ret = panel->ops->blank(panel, blank_mode);
+		if (ret && !dpu_ctrl_suspend(&fbdev->dctrl))
+			fbdev->dctrl.blank = 1;
+	}
 
 	return ret;
 }
@@ -1626,9 +1629,8 @@ static int ingenicfb_resume(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	struct ingenicfb_device *fbdev = platform_get_drvdata(pdev);
 
-	if (!IS_ERR_OR_NULL(fbdev) && !fbdev->blank_at_suspend) {
-		fb_blank(fbdev->fb, FB_BLANK_UNBLANK);
-	}
+	if (!IS_ERR_OR_NULL(fbdev) && !fbdev->blank_at_suspend)
+		return fb_blank(fbdev->fb, FB_BLANK_UNBLANK);
 
 	return 0;
 }

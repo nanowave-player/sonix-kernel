@@ -653,10 +653,23 @@ static int panel_power_locked(struct hiby_panel *p, int power, bool may_sleep)
 		} else {
 			ret = hiby_panel_power_on(p);
 		}
-		if (!ret)
-			r1_display_call(R1_PANEL, "backlight enable", backlight_enable(p->backlight));
+		if (!ret) {
+			r1_display_call(R1_PANEL, "backlight enable",
+					ret = backlight_enable(p->backlight));
+			if (ret) {
+				dev_err(p->dev, "backlight enable failed: %d\n", ret);
+				backlight_disable(p->backlight);
+				hiby_panel_power_off(p);
+			}
+		}
 	} else if (!POWER_IS_ON(power) && POWER_IS_ON(p->power)) {
-		r1_display_call(R1_PANEL, "backlight disable", backlight_disable(p->backlight));
+		/* Keep powering down even if PWM failed. */
+		int err;
+
+		r1_display_call(R1_PANEL, "backlight disable",
+				err = backlight_disable(p->backlight));
+		if (err)
+			dev_warn(p->dev, "backlight disable failed: %d\n", err);
 		if (may_sleep) {
 			r1_sleep(p);
 			p->asleep = true;
@@ -732,21 +745,22 @@ static void hiby_panel_disable(struct lcd_panel *panel)
 }
 
 /* From inside ingenicfb's fb_blank, before the backlight hears of it */
-static void hiby_panel_blank(struct lcd_panel *panel, int blank_mode)
+static int hiby_panel_blank(void *data, int blank_mode)
 {
+	struct lcd_panel *panel = data;
 	struct hiby_panel *p = container_of(panel, struct hiby_panel,
 					    lcd_panel);
 
 	/* ingenicfb stops scan-out for every mode except UNBLANK. */
 	if (blank_mode != FB_BLANK_UNBLANK)
 		blank_mode = FB_BLANK_POWERDOWN;
-	panel_power(p, blank_mode, READ_ONCE(blank_sleep));
+	return panel_power(p, blank_mode, READ_ONCE(blank_sleep));
 }
 
 static struct lcd_panel_ops hiby_panel_ops = {
 	.enable = (void *)hiby_panel_enable,
 	.disable = (void *)hiby_panel_disable,
-	.blank = (void *)hiby_panel_blank,
+	.blank = hiby_panel_blank,
 };
 
 /*

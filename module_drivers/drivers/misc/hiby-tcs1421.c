@@ -20,8 +20,8 @@
 //   StrongDRP     0    1
 //   NormalDRP     1    1   also any other word; the role at probe
 //
-// Suspend switches the pins to Source without changing the word, resume
-// applies the word again, as on 4.4.
+// Preserve the requested role during suspend to avoid a spurious USB-C
+// detach/attach. Reapply it on resume in case the GPIOs lost state.
 
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
@@ -47,6 +47,10 @@ static const struct {
 };
 
 #define TCS1421_SOURCE	1
+
+static bool force_source_suspend;
+module_param(force_source_suspend, bool, 0644);
+MODULE_PARM_DESC(force_source_suspend, "Force Source during suspend as on firmware 4.4");
 
 struct tcs1421 {
 	struct gpio_desc *cfg0;
@@ -133,7 +137,8 @@ static int tcs1421_suspend(struct device *dev)
 	struct tcs1421 *tcs = dev_get_drvdata(dev);
 
 	mutex_lock(&tcs->lock);
-	tcs1421_apply(tcs, TCS1421_SOURCE);
+	if (READ_ONCE(force_source_suspend))
+		tcs1421_apply(tcs, TCS1421_SOURCE);
 	mutex_unlock(&tcs->lock);
 	return 0;
 }

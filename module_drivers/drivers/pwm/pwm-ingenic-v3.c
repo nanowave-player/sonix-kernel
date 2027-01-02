@@ -427,19 +427,14 @@ static int ingenic_pwm_config(struct pwm_chip *chip, struct pwm_device *pwm,
 	unsigned int prescale = 0;
 	unsigned long long tmp;
 	unsigned int period_tmp = 0;
-	int mode = 0;
+	int mode = 0, busy;
 
 	mutex_lock(&ingenic_pwm->mutex);
-	if (duty_ns < 0 || duty_ns > period_ns) {
+	if (period_ns <= 0 || duty_ns < 0 || duty_ns > period_ns) {
 		pr_err("%s, duty_ns(%d)< 0 or duty_ns > period_ns(%d)\n",
 		       __func__, duty_ns, period_ns);
 		mutex_unlock(&ingenic_pwm->mutex);
 		return -EINVAL;
-	}
-
-	if (duty_ns < 0 || duty_ns > period_ns) {
-		mutex_unlock(&ingenic_pwm->mutex);
-		return -ERANGE;
 	}
 
 	/*select mode */
@@ -539,8 +534,11 @@ static int ingenic_pwm_config(struct pwm_chip *chip, struct pwm_device *pwm,
 			} else {
 				r1_event(R1_PWM, "+ pwm busy ch=%d", channel);
 				pwm_update(ingenic_pwm, channel);
-				while (pwm_busy(ingenic_pwm, channel))
-					;
+				if (read_poll_timeout(pwm_busy, busy, !busy, 10, 10000,
+						      false, ingenic_pwm, channel)) {
+					mutex_unlock(&ingenic_pwm->mutex);
+					return -ETIMEDOUT;
+				}
 				r1_event(R1_PWM, "- pwm busy ch=%d", channel);
 			}
 		}
@@ -697,7 +695,7 @@ static int ingenic_pwm_set_polarity(struct pwm_chip *chip,
 	struct ingenic_pwm_chip *ingenic_pwm = to_ingenic_chip(chip);
 
 	mutex_lock(&ingenic_pwm->mutex);
-	ingenic_pwm->chan->init_level = polarity;
+	ingenic_pwm->chan[pwm->hwpwm].init_level = polarity;
 	mutex_unlock(&ingenic_pwm->mutex);
 	return 0;
 }
@@ -1594,44 +1592,53 @@ static void ingenic_pwm_remove(struct platform_device *pdev)
 }
 
 #ifdef CONFIG_PM_SLEEP
+/* The core retains requested states across sleep and skips identical
+ * requests. Restore only live R1 outputs, never a blanked backlight.
+ * Other boards retain their existing suspend cache invalidation. */
 static int ingenic_pwm_suspend(struct device *dev)
 {
-	struct ingenic_pwm_chip *chip = dev_get_drvdata(dev);
+	struct ingenic_pwm_chip *priv = dev_get_drvdata(dev);
 	unsigned int i;
 
-	/*
-	 * No one preserves these values during suspend so reset them.
-	 * Otherwise driver leaves PWM unconfigured if same values are
-	 * passed to pwm_config() next time.
-	 */
-	for (i = 0; i < chip->chip_priv->npwm; ++i) {
-		struct ingenic_pwm_chan *chan = &chip->chan[i];
-
-		chan->period_ns = 0;
-		chan->duty_ns = 0;
+	guard(mutex)(&priv->chip->nonatomic_lock);
+	for (i = 0; i < priv->chip->npwm; i++) {
+		priv->chan[i].period_ns = 0;
+		priv->chan[i].duty_ns = 0;
 	}
-
 	return 0;
 }
 
 static int ingenic_pwm_resume(struct device *dev)
 {
-	struct ingenic_pwm_chip *chip = dev_get_drvdata(dev);
-	unsigned int chan;
+	struct ingenic_pwm_chip *priv = dev_get_drvdata(dev);
+	struct pwm_chip *chip = priv->chip;
+	unsigned int i;
+	int ret = 0;
 
-	r1_event(R1_PWM, "pwm resume gated=%d", chip->clocks_gated);
-	/*
-	 * Inverter setting must be preserved across suspend/resume
-	 * as nobody really seems to configure it more than once.
-	 */
-	for (chan = 0; chan < chip->chip_priv->npwm; ++chan) {
-		if (chip->output_mask & BIT(chan)) {
-			/*TODO: ??*/
-		}
+	if (!of_machine_is_compatible("hiby,r1"))
+		return 0;
+
+	guard(mutex)(&chip->nonatomic_lock);
+	r1_event(R1_PWM, "pwm resume gated=%d", priv->clocks_gated);
+	for (i = 0; i < chip->npwm; i++) {
+		struct pwm_device *pwm = &chip->pwms[i];
+		const struct pwm_state *state = &pwm->state;
+
+		if (!state->enabled || priv->chan[i].mode != COMMON_MODE)
+			continue;
+		ret = r1_pwm_wake(priv);
+		if (ret)
+			break;
+		ingenic_pwm_set_polarity(chip, pwm, state->polarity);
+		ret = ingenic_pwm_config(chip, pwm, state->duty_cycle, state->period);
+		if (ret)
+			break;
 	}
-	return 0;
+	r1_pwm_gate_idle(priv);
+	return ret;
 }
-#endif
+
+#endif /* CONFIG_PM_SLEEP */
 
 static SIMPLE_DEV_PM_OPS(ingenic_pwm_pm_ops, ingenic_pwm_suspend,
 			 ingenic_pwm_resume);

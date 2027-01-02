@@ -918,7 +918,7 @@ static void ingenic_mmc_request_timeout(struct timer_list *t)
 
 	if (host->index == 1)
 		r1_event(R1_SD, "sd timeout state=%d stat=%08x", host->state, status);
-	if (host->timeout_cnt++ < (3000 / TIMEOUT_PERIOD)) {
+	if (++host->timeout_cnt == 1) {
 		dev_warn(host->dev,
 			 "timeout %dms op:%d %s sz:%d state:%d STAT:0x%08X DMALEN:0x%08X blks:%d/%d clk:%s\n",
 			 host->timeout_cnt * TIMEOUT_PERIOD, host->cmd->opcode,
@@ -929,11 +929,8 @@ static void ingenic_mmc_request_timeout(struct timer_list *t)
 			 status, msc_readl(host, DMALEN), msc_readl(host, SNOB),
 			 msc_readl(host, NOB),
 			 __clk_is_enabled(host->clk_cgu) ? "enable" : "disable");
-		mod_timer(&host->request_timer,
-			  jiffies + msecs_to_jiffies(TIMEOUT_PERIOD));
-		return;
-
-	} else if (host->timeout_cnt++ < (60000 / TIMEOUT_PERIOD)) {
+	}
+	if (host->timeout_cnt < DIV_ROUND_UP(60000, TIMEOUT_PERIOD)) {
 		mod_timer(&host->request_timer,
 			  jiffies + msecs_to_jiffies(TIMEOUT_PERIOD));
 		return;
