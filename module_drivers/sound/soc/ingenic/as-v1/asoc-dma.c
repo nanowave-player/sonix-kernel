@@ -282,8 +282,10 @@ static void ingenic_pcm_wake(void)
 static void ingenic_pcm_wait_stopped(struct ingenic_pcm_runtime_data *prtd)
 {
 	flush_work(&prtd->quiet_work);
-	while (atomic_read(&prtd->wait_stopdma))
-		msleep(10);
+	/* Drain the fallback and any in-flight period callback before
+	 * reconfiguring or freeing the ring. Both paths can finish STOP. */
+	flush_delayed_work(&prtd->stopdma_delayed_work);
+	dmaengine_synchronize(prtd->dma_chan);
 }
 
 /* Out to memory, for a ring reached through a cached address. */
@@ -543,14 +545,13 @@ static int ingenic_pcm_hw_params(struct snd_soc_component *component,
 			slave_config.src_maxburst / slave_config.src_addr_width;
 	}
 
+	ingenic_pcm_wait_stopped(prtd);
 	ret = dmaengine_slave_config(prtd->dma_chan, &slave_config);
 	if (ret)
 		return ret;
 
-	ingenic_pcm_wait_stopped(prtd);
-
-	prtd->stopdma_delayed_jiffies =
-		2 * (params_period_size(params) * HZ / params_rate(params));
+	prtd->stopdma_delayed_jiffies = max_t(unsigned long, 1,
+		DIV_ROUND_UP(2 * params_period_size(params) * HZ, params_rate(params)));
 	ret = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(params));
 	if (ret < 0)
 		return ret;
@@ -657,7 +658,7 @@ static int ingenic_pcm_prepare_and_submit(struct snd_pcm_substream *substream)
 	desc->callback = ingenic_pcm_dma_complete;
 	desc->callback_param = substream;
 	prtd->cookie = dmaengine_submit(desc);
-	return 0;
+	return dma_submit_error(prtd->cookie);
 }
 
 static int ingenic_pcm_trigger(struct snd_soc_component *component,
@@ -700,11 +701,12 @@ static int ingenic_pcm_trigger(struct snd_soc_component *component,
 		}
 		ret = dmaengine_terminate_all(prtd->dma_chan);
 		if (ret == -EBUSY) {
+			atomic_set(&prtd->wait_stopdma, 1);
 			schedule_delayed_work(&prtd->stopdma_delayed_work,
 					      prtd->stopdma_delayed_jiffies);
-			atomic_set(&prtd->wait_stopdma, 1);
+			return 0;
 		}
-		break;
+		return ret;
 	default:
 		return -EINVAL;
 	}
@@ -947,14 +949,12 @@ static int ingenic_pcm_close(struct snd_soc_component *component,
 
 	DMA_DEBUG_MSG("%s enter\n", __func__);
 
-	flush_work(&prtd->quiet_work);
-	BUG_ON(atomic_read(&prtd->wait_stopdma));
-	flush_delayed_work(&prtd->stopdma_delayed_work);
+	ingenic_pcm_wait_stopped(prtd);
 
 	ingenic_pcm_close_debug_file(substream);
 
 	prtd->act = 0;
-	substream->private_data = NULL;
+	substream->runtime->private_data = NULL;
 
 	kfree(prtd);
 	return 0;

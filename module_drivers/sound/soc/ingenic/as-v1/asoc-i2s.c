@@ -160,6 +160,8 @@ static int ingenic_set_sysclk(struct snd_soc_dai *dai, int clk_id,
 {
 	struct ingenic_i2s *ingenic_i2s = dev_get_drvdata(dai->dev);
 	struct device *aic = ingenic_i2s->aic;
+	int stream = STREAM_COMMON;
+	int ret;
 
 	I2S_DEBUG_MSG("enter %s clk_id %d req %d clk dir %d\n", __func__,
 	              clk_id, freq, dir);
@@ -174,21 +176,16 @@ static int ingenic_set_sysclk(struct snd_soc_dai *dai, int clk_id,
 		}
 	}
 
-	if (clk_id & INGENIC_I2S_PLAYBACK) {
-		aic_set_rate(aic, freq, STREAM_PLAY);
-	} else if (clk_id & INGENIC_I2S_CAPTURE) {
-		if (ingenic_i2s->priv->have_share_clk) {
-#ifdef CONFIG_SND_ASOC_INGENIC_SHARE_CLK
-			aic_set_rate(aic, freq, STREAM_PLAY);
-#else
-			aic_set_rate(aic, freq, STREAM_RECORD);
-#endif
-		} else {
-			aic_set_rate(aic, freq, STREAM_RECORD);
-		}
-	} else {
-		aic_set_rate(aic, freq, STREAM_COMMON);
-	}
+	if (clk_id & INGENIC_I2S_PLAYBACK)
+		stream = STREAM_PLAY;
+	else if (clk_id & INGENIC_I2S_CAPTURE)
+		stream = ingenic_i2s->priv->have_share_clk &&
+			 IS_ENABLED(CONFIG_SND_ASOC_INGENIC_SHARE_CLK) ?
+			 STREAM_PLAY : STREAM_RECORD;
+
+	ret = aic_set_rate(aic, freq, stream);
+	if (ret < 0)
+		return ret;
 
 	if (ingenic_i2s->priv->ctrl_sysclk_output) {
 		if (dir  == SND_SOC_CLOCK_OUT) {

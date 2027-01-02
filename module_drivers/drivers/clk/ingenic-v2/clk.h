@@ -462,17 +462,19 @@ struct ingenic_pll_clock {
 	int         lock_offset;
 	const char              *alias;
 	struct ingenic_pll_hwdesc *hwdesc;
+	unsigned int rate_count;
 	struct ingenic_pll_rate_table *rate_table;
 };
 
 #define PLL(_id, _name, _parent_name, _hwdesc, _rtable) \
-	{   \
-		.id = _id,  \
-		      .dev_name = _name,  \
-		                  .name = _name,  \
-		                          .parent_name = _parent_name,    \
-		                              .hwdesc = _hwdesc,  \
-		                                        .rate_table = _rtable,  \
+	{ \
+		.id = _id, \
+		.dev_name = _name, \
+		.name = _name, \
+		.parent_name = _parent_name, \
+		.hwdesc = _hwdesc, \
+		.rate_count = ARRAY_SIZE(_rtable), \
+		.rate_table = _rtable, \
 	}
 
 struct ingenic_clock_reg_cache {

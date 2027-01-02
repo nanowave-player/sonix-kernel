@@ -1,3 +1,4 @@
+#include <linux/iopoll.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/io.h>
@@ -17,16 +18,9 @@ struct clk_cgu_divider {
 
 static int clk_cgu_wait(void __iomem *reg, u8 shift)
 {
-	unsigned int timeout = 0xfffff;
+	u32 value;
 
-	while (((readl(reg) >> shift) & 1) && --timeout)
-		;
-	if (!timeout) {
-		printk("WARNING : why cannot wait cgu stable ???\n");
-		return -ETIMEDOUT;
-	} else {
-		return 0;
-	}
+	return readl_poll_timeout_atomic(reg, value, !(value & BIT(shift)), 1, 10000);
 }
 
 static int cgu_divider_enable(struct clk_cgu_divider *cgu_div)
@@ -108,7 +102,8 @@ static int clk_cgu_divider_set_rate(struct clk_hw *hw, unsigned long rate,
 
 	ret = cgu_div->div_ops->set_rate(&cgu_div->div.hw, rate, parent_rate);
 
-	cgu_divider_enable(cgu_div);
+	if (!ret)
+		ret = cgu_divider_enable(cgu_div);
 
 	if (cgu_div->lock)
 		spin_unlock_irqrestore(cgu_div->lock, flags);
@@ -134,16 +129,17 @@ static int clk_cgu_divider_enable(struct clk_hw *hw)
 {
 	struct clk_cgu_divider *cgu_div = to_clk_cgu_divider(hw);
 	unsigned long flags = 0;
+	int ret;
 
 	if (cgu_div->lock)
 		spin_lock_irqsave(cgu_div->lock, flags);
 
-	cgu_divider_enable(cgu_div);
+	ret = cgu_divider_enable(cgu_div);
 
 	if (cgu_div->lock)
 		spin_unlock_irqrestore(cgu_div->lock, flags);
 
-	return 0;
+	return ret;
 }
 
 static struct clk_ops clk_cgu_divider_ops = {

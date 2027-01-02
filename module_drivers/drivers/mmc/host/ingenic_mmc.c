@@ -22,6 +22,7 @@
 #include <linux/scatterlist.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/gpio.h>
 #include <linux/clk.h>
 #include <linux/regulator/consumer.h>
@@ -144,10 +145,19 @@ static inline void disable_msc_irq(struct ingenic_mmc_host *host,
 	spin_unlock_bh(&host->lock);
 }
 
-static inline void ingenic_mmc_reset(struct ingenic_mmc_host *host)
+/* Reset can also run from card-detect timer context. */
+#define MSC_RESET_US 100000
+#define MSC_POLL_US  1000000
+
+static inline u32 msc_status(struct ingenic_mmc_host *host)
+{
+	return msc_readl(host, STAT);
+}
+
+static int ingenic_mmc_reset(struct ingenic_mmc_host *host)
 {
 	unsigned int clkrt = msc_readl(host, CLKRT);
-	unsigned int cnt = 100 * 1000 * 1000;
+	u32 status;
 	int vl;
 
 	msc_writel(host, CTRL, CTRL_RESET);
@@ -155,9 +165,11 @@ static inline void ingenic_mmc_reset(struct ingenic_mmc_host *host)
 	vl &= ~CTRL_RESET;
 	msc_writel(host, CTRL, vl);
 
-	while ((msc_readl(host, STAT) & STAT_IS_RESETTING) && (--cnt))
-		;
-	WARN_ON(!cnt);
+	if (read_poll_timeout_atomic(msc_status, status, !(status & STAT_IS_RESETTING),
+				     1, MSC_RESET_US, false, host)) {
+		dev_err_ratelimited(host->dev, "reset timeout, STAT=%#x\n", status);
+		return -ETIMEDOUT;
+	}
 
 	if (host->pdata->sdio_clk)
 		msc_writel(host, CTRL, CTRL_CLOCK_START);
@@ -168,6 +180,7 @@ static inline void ingenic_mmc_reset(struct ingenic_mmc_host *host)
 	msc_writel(host, IFLG, 0xffffffff);
 
 	msc_writel(host, CLKRT, clkrt);
+	return 0;
 }
 
 static inline void ingenic_mmc_stop_dma(struct ingenic_mmc_host *host)
@@ -210,32 +223,21 @@ static inline int check_error_status(struct ingenic_mmc_host *host,
 static int ingenic_mmc_polling_status(struct ingenic_mmc_host *host,
 				      unsigned int status)
 {
-	unsigned int cnt = 100 * 1000 * 1000;
+	u32 value;
+	int ret;
 
-	while (!(msc_readl(host, STAT) & (status | ERROR_STAT)) &&
-	       test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags) && (--cnt))
-		;
-
-	if (unlikely(!cnt)) {
-		dev_err(host->dev,
-			"polling status(0x%08X) time out, op=%d, status=0x%08X\n",
-			status, host->cmd->opcode, msc_readl(host, STAT));
-		return -1;
+	ret = read_poll_timeout_atomic(msc_status, value,
+			(value & (status | ERROR_STAT)) ||
+			!test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags),
+			2, MSC_POLL_US, false, host);
+	if (ret) {
+		dev_err_ratelimited(host->dev, "timeout waiting for %#x, STAT=%#x\n",
+				    status, value);
+		return ret;
 	}
-	if (unlikely(!test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags))) {
-		dev_err(host->dev,
-			"card remove while pollingstatus(0x%08X), op=%d\n",
-			status, host->cmd->opcode);
-		return -1;
-	}
-	if (msc_readl(host, STAT) & ERROR_STAT) {
-		dev_err(host->dev,
-			"polling status(0x%08X) error, op=%d, status=0x%08X\n",
-			status, host->cmd->opcode, msc_readl(host, STAT));
-		return -1;
-	}
-
-	return 0;
+	if (!test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags))
+		return -ENOMEDIUM;
+	return check_error_status(host, value) ? -EIO : 0;
 }
 
 static void send_stop_command(struct ingenic_mmc_host *host)
@@ -630,128 +632,68 @@ static inline void ingenic_mmc_dma_start(struct ingenic_mmc_host *host,
  */
 static int wait_cmd_response(struct ingenic_mmc_host *host)
 {
-	if (ingenic_mmc_polling_status(host, STAT_END_CMD_RES) < 0) {
-		dev_err(host->dev, "PIO mode: command response error\n");
-		return -1;
-	}
-	msc_writel(host, IFLG, IFLG_END_CMD_RES);
-	return 0;
+	int ret = ingenic_mmc_polling_status(host, STAT_END_CMD_RES);
+
+	if (!ret)
+		msc_writel(host, IFLG, IFLG_END_CMD_RES);
+	return ret;
 }
 
-static void do_pio_read(struct ingenic_mmc_host *host, unsigned int *addr,
-			unsigned int cnt)
+/* Check the FIFO for the final partial word as well. */
+static int msc_wait_fifo(struct ingenic_mmc_host *host, u32 blocked)
 {
-	int i = 0;
-	unsigned int status = 0;
+	u32 value;
+	int ret;
 
-	for (i = 0; i < cnt / 4; i++) {
-		while (((status = msc_readl(host, STAT)) &
-			STAT_DATA_FIFO_EMPTY) &&
-		       test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags))
-			;
-
-		if (!test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags)) {
-			host->data->error = -ENOMEDIUM;
-			dev_err(host->dev,
-				"PIO mode: card remove while reading\n");
-			return;
-		}
-		if (check_error_status(host, status)) {
-			host->data->error = -1;
-			return;
-		}
-		*addr++ = msc_readl(host, RXFIFO);
-	}
-
-	/*
-	 * These codes handle the last 1, 2 or 3 bytes transfer.
-	 */
-	if (cnt & 3) {
-		u32 n = cnt & 3;
-		u32 data = msc_readl(host, RXFIFO);
-		u8 *p = (u8 *)addr;
-
-		while (n--) {
-			*p++ = data;
-			data >>= 8;
-		}
-	}
-}
-
-static void do_pio_write(struct ingenic_mmc_host *host, unsigned int *addr,
-			 unsigned int cnt)
-{
-	int i = 0;
-	unsigned int status = 0;
-
-	for (i = 0; i < (cnt / 4); i++) {
-		while (((status = msc_readl(host, STAT)) &
-			STAT_DATA_FIFO_FULL) &&
-		       test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags))
-			;
-
-		if (!test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags)) {
-			host->data->error = -ENOMEDIUM;
-			dev_err(host->dev,
-				"PIO mode: card remove while writing\n");
-			break;
-		}
-		if (check_error_status(host, status)) {
-			host->data->error = -1;
-			return;
-		}
-		msc_writel(host, TXFIFO, *addr++);
-	}
-
-	/*
-	 * These codes handle the last 1, 2 or 3 bytes transfer.
-	 */
-	if (cnt & 3) {
-		u32 data = 0;
-		u8 *p = (u8 *)addr;
-
-		for (i = 0; i < (cnt & 3); i++)
-			data |= *p++ << (8 * i);
-
-		msc_writel(host, TXFIFO, data);
-	}
+	ret = read_poll_timeout_atomic(msc_status, value,
+			!(value & blocked) || (value & ERROR_STAT) ||
+			!test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags),
+			1, MSC_POLL_US, false, host);
+	if (ret)
+		return ret;
+	if (!test_bit(INGENIC_MMC_CARD_PRESENT, &host->flags))
+		return -ENOMEDIUM;
+	return check_error_status(host, value) ? -EIO : 0;
 }
 
 static inline void pio_trans_start(struct ingenic_mmc_host *host,
 				   struct mmc_data *data)
 {
-	unsigned int *addr = sg_virt(data->sg);
-	unsigned int cnt = sg_dma_len(data->sg);
+	u8 *addr = sg_virt(data->sg);
+	unsigned int left = sg_dma_len(data->sg);
+	bool write = data->flags & MMC_DATA_WRITE;
+	u32 blocked = write ? STAT_DATA_FIFO_FULL : STAT_DATA_FIFO_EMPTY;
 
-	if (data->flags & MMC_DATA_WRITE)
-		do_pio_write(host, addr, cnt);
-	else
-		do_pio_read(host, addr, cnt);
+	while (left) {
+		unsigned int n = min_t(unsigned int, left, sizeof(u32));
+		u32 word = 0;
+
+		data->error = msc_wait_fifo(host, blocked);
+		if (data->error)
+			return;
+		if (write) {
+			memcpy(&word, addr, n);
+			msc_writel(host, TXFIFO, word);
+		} else {
+			word = msc_readl(host, RXFIFO);
+			memcpy(addr, &word, n);
+		}
+		addr += n;
+		left -= n;
+	}
 }
 
 static void pio_trans_done(struct ingenic_mmc_host *host, struct mmc_data *data)
 {
-	if (data->error == 0)
-		data->bytes_xfered = data->blocks * data->blksz;
-	else
-		data->bytes_xfered = 0;
+	bool write = data->flags & MMC_DATA_WRITE;
 
-	if (host->mrq->stop) {
-		if (ingenic_mmc_polling_status(host, STAT_AUTO_CMD12_DONE) <
-		    0) {
-			data->error = -EIO;
-		}
-	}
-
-	if (data->flags & MMC_DATA_WRITE) {
-		if (ingenic_mmc_polling_status(host, STAT_PRG_DONE) < 0)
-			data->error = -EIO;
-		clear_msc_irq(host, IFLG_PRG_DONE);
-	} else {
-		if (ingenic_mmc_polling_status(host, STAT_DATA_TRAN_DONE) < 0)
-			data->error = -EIO;
-		clear_msc_irq(host, IFLG_DATA_TRAN_DONE);
-	}
+	if (!data->error && host->mrq->stop)
+		data->error = ingenic_mmc_polling_status(host, STAT_AUTO_CMD12_DONE);
+	if (!data->error)
+		data->error = ingenic_mmc_polling_status(host,
+				write ? STAT_PRG_DONE : STAT_DATA_TRAN_DONE);
+	clear_msc_irq(host, write ? IFLG_PRG_DONE : IFLG_DATA_TRAN_DONE);
+	data->bytes_xfered = data->error ? 0 : data->blocks * data->blksz;
 }
 
 /*-------------------------End PIO transfer mode---------------------------*/
@@ -807,7 +749,7 @@ static void ingenic_mmc_data_start(struct ingenic_mmc_host *host,
 	}
 }
 
-static void ingenic_mmc_command_start(struct ingenic_mmc_host *host,
+static bool ingenic_mmc_command_start(struct ingenic_mmc_host *host,
 				      struct mmc_command *cmd)
 {
 	unsigned long cmdat = 0;
@@ -839,18 +781,18 @@ static void ingenic_mmc_command_start(struct ingenic_mmc_host *host,
 	msc_writel(host, CMDAT, host->cmdat);
 	msc_writel(host, CTRL, CTRL_START_OP);
 	if (is_pio_mode(host)) {
-		if (wait_cmd_response(host) < 0) {
-			cmd->error = -ETIMEDOUT;
+		cmd->error = wait_cmd_response(host);
+		if (!cmd->error)
+			ingenic_mmc_command_done(host, host->cmd);
+		if (cmd->error || !host->data) {
 			timer_delete_sync(&host->request_timer);
+			if (!host->pdata->pio_mode)
+				disable_pio_mode(host);
 			ingenic_mmc_request_done(host);
-			return;
-		}
-		ingenic_mmc_command_done(host, host->cmd);
-		if (!host->data) {
-			timer_delete_sync(&host->request_timer);
-			ingenic_mmc_request_done(host);
+			return false;
 		}
 	}
+	return true;
 }
 
 static void ingenic_mmc_request(struct mmc_host *mmc, struct mmc_request *mrq)
@@ -901,8 +843,7 @@ static void ingenic_mmc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	host->timeout_cnt = 0;
 	mod_timer(&host->request_timer,
 		  jiffies + msecs_to_jiffies(TIMEOUT_PERIOD));
-	ingenic_mmc_command_start(host, host->cmd);
-	if (host->data)
+	if (ingenic_mmc_command_start(host, host->cmd) && host->data)
 		ingenic_mmc_data_start(host, host->data);
 	if (unlikely(test_and_clear_bit(INGENIC_MMC_CARD_NEED_INIT,
 					&host->flags))) {
@@ -1399,7 +1340,8 @@ static ssize_t ingenic_mmc_present_store(struct device *dev,
 		dev_info(host->dev, "card remove via sysfs\n");
 		clear_bit(INGENIC_MMC_CARD_PRESENT, &host->flags);
 		mmc_detect_change(host->mmc, 0);
-		ingenic_mmc_reset(host);
+		if (ingenic_mmc_reset(host))
+			return -ETIMEDOUT;
 
 	} else {
 		dev_err(host->dev,
@@ -1498,7 +1440,10 @@ static int __init ingenic_mmc_dma_init(struct ingenic_mmc_host *host)
 
 static int __init ingenic_mmc_msc_init(struct ingenic_mmc_host *host)
 {
-	ingenic_mmc_reset(host);
+	int ret = ingenic_mmc_reset(host);
+
+	if (ret)
+		return ret;
 	host->cmdat_def = CMDAT_RTRG_EQUALT_16 | CMDAT_TTRG_LESS_16 |
 			  CMDAT_BUS_WIDTH_1BIT;
 

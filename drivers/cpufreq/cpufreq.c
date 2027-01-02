@@ -2021,7 +2021,7 @@ static void r1_restore_governor(struct work_struct *work)
 }
 static DECLARE_DELAYED_WORK(r1_restore_work, r1_restore_governor);
 
-static bool r1_select_performance(void)
+static bool r1_select_performance(bool *changed)
 {
 	struct cpufreq_policy *policy __free(put_cpufreq_policy) = cpufreq_cpu_get(0);
 	struct cpufreq_governor *perf, *old;
@@ -2060,6 +2060,7 @@ static bool r1_select_performance(void)
 		return false;
 	}
 	r1_saved_gov = old;
+	*changed = true;
 	r1_min("governor %s->performance khz=%u", old->name, policy->cur);
 	return true;
 }
@@ -2068,11 +2069,13 @@ static bool r1_select_performance(void)
  * worker before touching its saved reference, without holding policy locks. */
 void cpufreq_r1_perf_prepare(void)
 {
+	bool changed = false;
+
 	cancel_delayed_work_sync(&r1_restore_work);
-	if (r1_select_performance())
-		msleep(500);
-	else
+	if (!r1_select_performance(&changed))
 		pr_warn("R1 performance governor unavailable\n");
+	else if (changed)
+		msleep(500);
 }
 
 void cpufreq_r1_perf_finish(bool resumed)

@@ -674,7 +674,7 @@ static enum dma_status ingenic_dma_tx_status(struct dma_chan *chan,
 
 static void ingenic_dma_start_trans(struct ingenic_dma_chan *dmac)
 {
-	static struct virt_dma_desc *vd;
+	struct virt_dma_desc *vd;
 	struct ingenic_dma_sdesc *sdesc;
 	int i;
 
@@ -722,7 +722,7 @@ static void ingenic_dma_start_trans(struct ingenic_dma_chan *dmac)
 	} else {
 		sdesc = dmac->sdesc;
 		WARN_ON_ONCE((!sdesc->cyclic));
-		WARN_ON_ONCE((!vd->tx.callback));
+		WARN_ON_ONCE(!sdesc->vd.tx.callback);
 		WARN_ON_ONCE((!dmac->fake_cyclic));
 		sdesc->status = STAT_RUNNING;
 		sdesc->curr_desc++;
@@ -796,6 +796,13 @@ jzdma_get_current_trans_addr(struct dma_chan *chan, dma_addr_t *dst_addr,
 }
 #endif
 
+static void ingenic_dma_synchronize(struct dma_chan *chan)
+{
+	struct ingenic_dma_chan *dmac = to_ingenic_dma_chan(chan);
+
+	vchan_synchronize(&dmac->vc);
+}
+
 static int ingenic_dma_terminate_all(struct dma_chan *chan)
 {
 	struct ingenic_dma_chan *dmac = to_ingenic_dma_chan(chan);
@@ -804,6 +811,8 @@ static int ingenic_dma_terminate_all(struct dma_chan *chan)
 	LIST_HEAD(head);
 
 	spin_lock_irqsave(&dmac->vc.lock, flags);
+	/* Discard a pending cyclic notification before freeing its descriptor. */
+	dmac->vc.cyclic = NULL;
 #ifdef AIC_USES_PDMA
 	/* the part handler audio driver */
 #ifdef CONFIG_SOC_X1000
@@ -819,17 +828,14 @@ static int ingenic_dma_terminate_all(struct dma_chan *chan)
 #endif
 	    || dmac->slave_id == INGENIC_DMA_REQ_PCM_TX ||
 	    dmac->slave_id == INGENIC_DMA_REQ_PCM_RX) {
-		if (dmac->sdesc) { /*DMA transfer is running*/
-			if (dmac->sdesc->status != STAT_STOPPED) {
-				dmac->sdesc->status = STAT_STOPPED;
-				writel(0, dmac->iomem + CH_DCS);
-			}
-			ingenic_dma_free_swdesc(&dmac->sdesc->vd);
+		/* Keep the active descriptor alive until the period callback
+		 * has drained in device_synchronize(). */
+		vchan_get_all_descriptors(&dmac->vc, &head);
+		if (dmac->sdesc) {
+			writel(0, dmac->iomem + CH_DCS);
+			vchan_terminate_vdesc(&dmac->sdesc->vd);
 			dmac->sdesc = NULL;
 		}
-
-		//      printk("%s[%d]: pdma%d\n",__func__,__LINE__,dmac->slave_id);
-		vchan_get_all_descriptors(&dmac->vc, &head);
 
 		spin_unlock_irqrestore(&dmac->vc.lock, flags);
 
@@ -875,7 +881,6 @@ static int ingenic_dma_terminate_all(struct dma_chan *chan)
 			   INGENIC_DMA_REQ_AUTO_TX) {
 			writel(0, dmac->iomem + CH_DCS);
 			ingenic_dma_free_swdesc(&dmac->sdesc->vd);
-			dmac->sdesc->status = STAT_STOPPED;
 			dmac->sdesc = NULL;
 			complete(&dmac->completion);
 			ret = 0; /*DMA transfer force stop !!!!!*/
@@ -1039,12 +1044,11 @@ static irqreturn_t pdmad_int_handler(int irq, void *dev)
 
 		if (!(pending & (1 << i)))
 			continue;
+		spin_lock(&dmac->vc.lock);
 		sdesc = dmac->sdesc;
-		if (sdesc && sdesc->cyclic) {
-			spin_lock(&dmac->vc.lock);
+		if (sdesc && sdesc->cyclic && sdesc->status != STAT_STOPPED)
 			vchan_cyclic_callback(&sdesc->vd);
-			spin_unlock(&dmac->vc.lock);
-		}
+		spin_unlock(&dmac->vc.lock);
 	}
 	return IRQ_HANDLED;
 }
@@ -1074,6 +1078,7 @@ static void ingenic_dma_free_chan_resources(struct dma_chan *chan)
 	ingenic_dma_terminate_all(chan);
 
 	ingenic_dma_wait_terminate_complete(chan);
+	ingenic_dma_synchronize(chan);
 	dma_pool_destroy(dmac->hdesc_pool);
 
 	spin_lock_irqsave(&dmac->hdesc_lock, flags);
@@ -1208,6 +1213,7 @@ static int __init ingenic_dma_probe(struct platform_device *pdev)
 	dma->dma_device.device_prep_dma_memcpy = ingenic_dma_prep_dma_memcpy;
 	dma->dma_device.device_config = ingenic_dma_config;
 	dma->dma_device.device_terminate_all = ingenic_dma_terminate_all;
+	dma->dma_device.device_synchronize = ingenic_dma_synchronize;
 	dma->dma_device.device_issue_pending = ingenic_dma_issue_pending;
 	dma->dma_device.copy_align = DMAENGINE_ALIGN_4_BYTES;
 	dma->dma_device.src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |

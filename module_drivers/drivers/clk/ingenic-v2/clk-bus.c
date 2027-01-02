@@ -1,3 +1,4 @@
+#include <linux/iopoll.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/io.h>
@@ -8,16 +9,9 @@
 
 static int clk_bus_wait(void __iomem *reg, u8 shift)
 {
-	unsigned int timeout = 0xfffff;
+	u32 value;
 
-	while (((readl(reg) >> shift) & 1) && --timeout)
-		;
-	if (!timeout) {
-		printk("WARNING : why cannot wait bus stable ???\n");
-		return -EIO;
-	} else {
-		return 0;
-	}
+	return readl_poll_timeout_atomic(reg, value, !(value & BIT(shift)), 1, 10000);
 }
 
 struct clk_bus_divider {
@@ -81,34 +75,21 @@ static int clk_bus_divider_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (bus_div->lock)
 		spin_lock_irqsave(bus_div->lock, flags);
 
-	/* set bus rate . */
-	if (bus_div->div_flags == BUS_DIV_SELF) {
-		ret = bus_div->div_ops->set_rate(&bus_div->div.hw, rate,
-						 parent_rate);
-	} else if (bus_div->div_flags == BUS_DIV_ONE) {
-		divider->shift = bus_div->shift1;
-		divider->width = bus_div->width1;
-		ret = bus_div->div_ops->set_rate(&bus_div->div.hw, rate,
-						 parent_rate);
-
+	divider->shift = bus_div->shift1;
+	divider->width = bus_div->width1;
+	ret = bus_div->div_ops->set_rate(&divider->hw, rate, parent_rate);
+	if (!ret && bus_div->div_flags != BUS_DIV_SELF) {
 		divider->shift = bus_div->shift2;
 		divider->width = bus_div->width2;
-		ret = bus_div->div_ops->set_rate(&bus_div->div.hw, rate,
-						 parent_rate);
-	} else if (bus_div->div_flags == BUS_DIV_TWO) {
+		if (bus_div->div_flags == BUS_DIV_TWO)
+			rate /= 2;
+		ret = bus_div->div_ops->set_rate(&divider->hw, rate, parent_rate);
 		divider->shift = bus_div->shift1;
 		divider->width = bus_div->width1;
-		ret = bus_div->div_ops->set_rate(&bus_div->div.hw, rate,
-						 parent_rate);
-
-		divider->shift = bus_div->shift2;
-		divider->width = bus_div->width2;
-		ret = bus_div->div_ops->set_rate(&bus_div->div.hw, rate / 2,
-						 parent_rate);
 	}
 
 	/* ce  */
-	if (ce > 0) {
+	if (!ret && ce > 0) {
 		val = readl(bus_div->div.reg);
 		val |= (1 << ce);
 		writel(val, bus_div->div.reg);

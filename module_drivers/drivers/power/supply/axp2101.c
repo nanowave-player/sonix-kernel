@@ -495,6 +495,9 @@ struct axp2101 {
 	struct power_supply *usb;
 
 	struct delayed_work work;
+	struct mutex irq_lock;		/* W1C status and IRQ recovery */
+	unsigned long irq_retry_at;
+	unsigned int irq_retry_ms;
 	bool irq_fault;		// keep sampling until IRQ setup succeeds again
 	bool has_irq;			// the VBUS interrupt: the poll may slow down
 	unsigned int vbus_reads;	// polls left that read VBUS since it fired
@@ -1368,16 +1371,21 @@ static int axp_check_vbus(struct axp2101 *axp)
 // done, the hold) is not in a hurry.
 static unsigned long axp_poll_delay(struct axp2101 *axp)
 {
-	if (!axp->has_irq || READ_ONCE(axp->irq_fault) || READ_ONCE(axp->vbus_reads))
+	if (!axp->has_irq || READ_ONCE(axp->vbus_reads))
 		return msecs_to_jiffies(POLL_MS);
 	if (axp->usb_online && axp->plug_count < PLUG_SETTLE)
 		return msecs_to_jiffies(POLL_MS);
 	if (!axp->present || !axp->gauge_ok)
 		return msecs_to_jiffies(POLL_MS);
+	/* Keep VBUS detection responsive even with a permanently stuck IRQ. */
+	if (READ_ONCE(axp->irq_fault))
+		return msecs_to_jiffies(2000);
 	if (IS_ENABLED(CONFIG_DT_HIBY_R1))
 		return round_jiffies_relative(msecs_to_jiffies(POLL_SLOW_MS));
 	return msecs_to_jiffies(POLL_SLOW_MS);
 }
+
+static void axp2101_setup_irq(struct axp2101 *axp);
 
 // The battery check, every axp_poll_delay(): the charger state and
 // whether a battery is there: three battery voltages of 2 V or more in a row
@@ -1391,6 +1399,9 @@ static void axp_battery_check(struct work_struct *work)
 	bool present;
 	int status1;
 
+	if (READ_ONCE(axp->irq_fault) &&
+	    time_after_eq(jiffies, READ_ONCE(axp->irq_retry_at)))
+		axp2101_setup_irq(axp);
 	status1 = axp_check_vbus(axp);
 
 	if (axp_read(axp, AXP_STATUS2, buf, 1) < 0)
@@ -1467,16 +1478,25 @@ static int axp_write(struct axp2101 *axp, u8 reg, const u8 *buf, u8 len)
 	return 0;
 }
 
+static void axp_irq_retry(struct axp2101 *axp)
+{
+	lockdep_assert_held(&axp->irq_lock);
+	axp->irq_retry_ms = axp->irq_retry_ms ?
+		min(axp->irq_retry_ms * 2, 30000U) : POLL_MS;
+	WRITE_ONCE(axp->irq_retry_at, jiffies + msecs_to_jiffies(axp->irq_retry_ms));
+	WRITE_ONCE(axp->irq_fault, true);
+}
+
 // The IRQ pin: VBUS came or went. The status is cleared until none is left,
 // as the pin, low while any status bit is set, gives an edge only when all
-// are clear; then the poll runs at once. A failed read leaves it to the
-// resume (axp2101_resume() clears the status too).
+// are clear; then the poll runs at once. Failed reads are retried by the worker.
 static irqreturn_t axp2101_irq(int irq, void *data)
 {
 	struct axp2101 *axp = data;
 	u8 status[3], events = 0;
 	int i, ret = 0;
 
+	mutex_lock(&axp->irq_lock);
 	for (i = 0; i < 4; i++) {
 		ret = axp_read(axp, AXP_IRQ_STATUS0, status, sizeof(status));
 		if (ret)
@@ -1490,9 +1510,11 @@ static irqreturn_t axp2101_irq(int irq, void *data)
 	}
 
 	if (ret || i == 4) {
-		WRITE_ONCE(axp->irq_fault, true);
-		dev_warn_ratelimited(axp->dev, "VBUS IRQ not drained, polling until resume\n");
+		if (!axp->irq_fault)
+			axp_irq_retry(axp);
+		dev_warn_ratelimited(axp->dev, "VBUS IRQ not drained, retry scheduled\n");
 	}
+	mutex_unlock(&axp->irq_lock);
 	WRITE_ONCE(axp->vbus_reads, VBUS_READS);
 	if (events) {
 		r1_min("vbus irq insert=%d remove=%d", !!(events & IRQ1_VBUS_INSERT),
@@ -1510,14 +1532,26 @@ static void axp2101_setup_irq(struct axp2101 *axp)
 	static const u8 enable[3] = { 0, IRQ1_VBUS_INSERT | IRQ1_VBUS_REMOVE, 0 };
 	static const u8 clear[3] = { 0xff, 0xff, 0xff };
 
+	u8 mask[3];
 	int ret;
 
+	guard(mutex)(&axp->irq_lock);
 	ret = axp_write(axp, AXP_IRQ_EN0, enable, sizeof(enable));
 	if (!ret)
 		ret = axp_write(axp, AXP_IRQ_STATUS0, clear, sizeof(clear));
-	WRITE_ONCE(axp->irq_fault, ret != 0);
-	if (ret)
-		dev_warn(axp->dev, "VBUS IRQ setup failed (%d), polling\n", ret);
+	if (!ret)
+		ret = axp_read(axp, AXP_IRQ_EN0, mask, sizeof(mask));
+	if (!ret && mask[1] != enable[1])
+		ret = -EIO;
+	if (ret) {
+		axp_irq_retry(axp);
+		dev_warn_ratelimited(axp->dev, "VBUS IRQ setup failed (%d), retry in %u ms\n",
+				     ret, axp->irq_retry_ms);
+		return;
+	}
+	axp->irq_retry_ms = 0;
+	WRITE_ONCE(axp->irq_fault, false);
+	WRITE_ONCE(axp->vbus_reads, VBUS_READS);
 }
 
 // Turns charging on again if charge_control_limit_max had it off.
@@ -1821,6 +1855,7 @@ static int axp2101_probe(struct i2c_client *client)
 		return -ENOMEM;
 	axp->dev = dev;
 	mutex_init(&axp->lock);
+	mutex_init(&axp->irq_lock);
 	axp->charge_current = CHARGE_CURRENT_MA;
 	axp->input_limit = INPUT_LIMIT_MA;
 	axp->present = 1;

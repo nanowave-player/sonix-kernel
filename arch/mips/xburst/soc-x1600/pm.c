@@ -172,10 +172,51 @@ static void x1600_pm_gate_check(void)
 }
 #endif
 
+/*
+ * cpu_sleep() and cpu_resume() are copied to TCSM and run there while DDR is
+ * in self-refresh, so they must not call anything in kernel text. The generic
+ * inl()/outl() behind cpm_inl()/cpm_outl() are not guaranteed to be inlined
+ * (gcc 12 at -Os emits them out of line), so use plain KSEG1 accesses here.
+ */
+#define tcsm_cpm_inl(off) \
+	(*(volatile unsigned int *)(CKSEG1ADDR(CPM_IOBASE) + (off)))
+#define tcsm_cpm_outl(val, off) \
+	(*(volatile unsigned int *)(CKSEG1ADDR(CPM_IOBASE) + (off)) = (val))
+
+/* DDR may be unavailable: do not call panic(), timers or kernel text.
+ * Restore the boot ROM vector before arming the same watchdog as reset.c.
+ * Only uncached registers and inline instructions are safe here. */
+static __always_inline __noreturn void tcsm_reset_on_timeout(void)
+{
+	volatile unsigned int *wdt = (void *)CKSEG1ADDR(WDT_IOBASE);
+	unsigned int vector = __read_32bit_c0_register($16, 6);
+
+	__write_32bit_c0_register($16, 6, (vector & 0xfff) | 0xbfc00000);
+	__asm__ volatile("ehb" ::: "memory");
+	tcsm_cpm_outl(tcsm_cpm_inl(CPM_OPCR) & ~(1U << 2), CPM_OPCR);
+	tcsm_cpm_outl(tcsm_cpm_inl(CPM_CLKGR) & ~(1U << 18), CPM_CLKGR);
+	wdt[0x3c / 4] = 1U << 16;	/* TCU_TSCR */
+	wdt[0x04 / 4] = 0;
+	wdt[0x08 / 4] = 0;
+	wdt[0x00 / 4] = 2;
+	wdt[0x0c / 4] = (3 << 3) | (1 << 1) | (1 << 10);
+	wdt[0x04 / 4] = 1;
+	__asm__ volatile("sync" ::: "memory");
+	for (;;)
+		__asm__ volatile("nop");
+}
+
+/* No running timekeeper in TCSM. Bound each hardware wait independently. */
+#define tcsm_wait_until(ready) do { \
+	unsigned int remaining = 0xffffff; \
+	while (!(ready)) \
+		if (!--remaining) \
+			tcsm_reset_on_timeout(); \
+} while (0)
+
 static __always_inline void ddrp_auto_calibration(void)
 {
 	unsigned int reg;
-	unsigned int timeout = 0xffffff;
 	unsigned int al, ah;
 
 	reg = ddr_readl(DDRP_INNOPHY_TRAINING_CTRL);
@@ -186,15 +227,7 @@ static __always_inline void ddrp_auto_calibration(void)
 	reg |= (DDRP_TRAINING_CTRL_DSACE_START);
 	ddr_writel(reg, DDRP_INNOPHY_TRAINING_CTRL);
 
-	while (!((ddr_readl(DDRP_INNOPHY_CALIB_DONE) & 0x13) == 3) &&
-	       --timeout) {
-		TCSM_PCHAR('t');
-		serial_put_hex(ddr_readl(DDRP_INNOPHY_CALIB_DONE));
-	}
-
-	if (!timeout) {
-		TCSM_PCHAR('f');
-	}
+	tcsm_wait_until((ddr_readl(DDRP_INNOPHY_CALIB_DONE) & 0x13) == 3);
 
 	reg = ddr_readl(DDRP_INNOPHY_TRAINING_CTRL);
 	reg &= ~(1);
@@ -354,8 +387,7 @@ static int soc_post_wakeup(void)
 		val |= (1 << 22);
 		cpm_outl(val, CPM_CPCCR);
 
-		while (cpm_inl(CPM_CPCSR) & 1)
-			;
+		tcsm_wait_until(!(tcsm_cpm_inl(CPM_CPCSR) & 1));
 	}
 
 #ifdef PM_TEST
@@ -428,13 +460,11 @@ static noinline void cpu_resume(void)
 		tmp &= ~(1 << 1);
 		reg_ddr_phy(0x21) = tmp;
 
-		while (!(reg_ddr_phy(0x42) & 0x8))
-			serial_put_hex(reg_ddr_phy(0x42));
+		tcsm_wait_until(reg_ddr_phy(0x42) & 0x8);
 
 		/* dfi_init_start = 0, wait dfi_init_complete */
 		*(volatile unsigned int *)0xb301208c &= ~1;
-		while (!(*(volatile unsigned int *)0xb301208c & (0x1 << 1)))
-			;
+		tcsm_wait_until(*(volatile unsigned int *)0xb301208c & (1 << 1));
 
 		/* bufferen_core = 1 */
 		tmp = *(volatile unsigned int *)0xb3012034;
@@ -445,8 +475,7 @@ static noinline void cpu_resume(void)
 		ddrc_ctrl &= ~(1 << 5);
 		ddr_writel(ddrc_ctrl, DDRC_CTRL);
 
-		while (ddr_readl(DDRC_STATUS) & (1 << 2))
-			;
+		tcsm_wait_until(!(ddr_readl(DDRC_STATUS) & (1 << 2)));
 
 		TCSM_DELAY(1000);
 		TCSM_PCHAR('1');
@@ -481,17 +510,6 @@ static noinline void cpu_resume(void)
 			 :);
 }
 
-/*
- * cpu_sleep() and cpu_resume() are copied to TCSM and run there while DDR is
- * in self-refresh, so they must not call anything in kernel text. The generic
- * inl()/outl() behind cpm_inl()/cpm_outl() are not guaranteed to be inlined
- * (gcc 12 at -Os emits them out of line), so use plain KSEG1 accesses here.
- */
-#define tcsm_cpm_inl(off) \
-	(*(volatile unsigned int *)(CKSEG1ADDR(CPM_IOBASE) + (off)))
-#define tcsm_cpm_outl(val, off) \
-	(*(volatile unsigned int *)(CKSEG1ADDR(CPM_IOBASE) + (off)) = (val))
-
 static noinline void cpu_sleep(void)
 {
 	TCSM_PCHAR('C');
@@ -525,8 +543,7 @@ static noinline void cpu_sleep(void)
 		val |= (1 << 22);
 		tcsm_cpm_outl(val, CPM_CPCCR);
 
-		while (tcsm_cpm_inl(CPM_CPCSR) & 1)
-			;
+		tcsm_wait_until(!(tcsm_cpm_inl(CPM_CPCSR) & 1));
 	}
 
 	TCSM_PCHAR('D');
@@ -565,8 +582,7 @@ static noinline void cpu_sleep(void)
 		ddrc_ctrl = ddr_readl(DDRC_CTRL);
 		ddrc_ctrl |= 1 << 5;
 		ddr_writel(ddrc_ctrl, DDRC_CTRL);
-		while (!(ddr_readl(DDRC_STATUS) & (1 << 2)))
-			;
+		tcsm_wait_until(ddr_readl(DDRC_STATUS) & (1 << 2));
 
 		/* bufferen_core = 0 */
 		tmp = *(volatile unsigned int *)0xb3012034;

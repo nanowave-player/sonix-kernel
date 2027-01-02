@@ -1,3 +1,4 @@
+#include <linux/iopoll.h>
 #include <linux/err.h>
 #include <linux/hrtimer.h>
 #include <linux/delay.h>
@@ -57,6 +58,8 @@ static unsigned long ingenic_v2_pll_recalc_rate(struct clk_hw *hw, unsigned long
 	od0 = (val >> pll->hwdesc->od0_sft) & ((1 << pll->hwdesc->od0_width) - 1);
 	od1 = (val >> pll->hwdesc->od1_sft) & ((1 << pll->hwdesc->od1_width) - 1);
 
+	if (!od1 || !od0 || !n)
+		return 0;
 	fout = parent_rate / (od1 * od0) / n * m;
 
 	return fout;
@@ -64,15 +67,9 @@ static unsigned long ingenic_v2_pll_recalc_rate(struct clk_hw *hw, unsigned long
 
 static int wait_pll_stable(void __iomem *reg, u32 shift)
 {
-	unsigned int timeout = 0xffff;
+	u32 value;
 
-	while ((!((readl(reg) >> shift) & 1)) && --timeout);
-	if (!timeout) {
-		printk("WARNING : why cannot wait pll stable ???\n");
-		return -ETIMEDOUT;
-	} else {
-		return 0;
-	}
+	return readl_poll_timeout_atomic(reg, value, value & BIT(shift), 1, PLL_TIMEOUT_MS * 1000);
 }
 
 static int ingenic_v2_pll_set_rate(struct clk_hw *hw, unsigned long drate, unsigned long prate)
@@ -88,16 +85,18 @@ static int ingenic_v2_pll_set_rate(struct clk_hw *hw, unsigned long drate, unsig
 			n = pll->rate_table[i].n;
 			od0 = pll->rate_table[i].od0;
 			od1 = pll->rate_table[i].od1;
+			break;
 		}
 	}
+
+	if (i == pll->rate_count)
+		return -EINVAL;
 
 	writel(0, pll->con_reg);
 	val = (m << pll->hwdesc->m_sft) | (n << pll->hwdesc->n_sft) | (od0 << pll->hwdesc->od0_sft) | (od1 << pll->hwdesc->od1_sft) | 1;
 	writel(val, pll->con_reg);
 
-	wait_pll_stable(pll->con_reg, pll->hwdesc->on_bit);
-
-	return 0;
+	return wait_pll_stable(pll->con_reg, pll->hwdesc->on_bit);
 }
 
 static const struct clk_ops ingenic_v2_pll_clk_ops = {
@@ -112,8 +111,8 @@ static void __init _ingenic_clk_register_pll(struct ingenic_clk_provider *ctx,
 {
 	struct ingenic_clk_pll *pll;
 	struct clk *clk;
-	struct clk_init_data init;
-	int ret, len;
+	struct clk_init_data init = {};
+	int ret;
 
 	pll = kzalloc(sizeof(*pll), GFP_KERNEL);
 	if (!pll) {
@@ -132,28 +131,23 @@ static void __init _ingenic_clk_register_pll(struct ingenic_clk_provider *ctx,
 	pll->hwdesc = pll_clk->hwdesc;
 	pll->con_reg = base + pll_clk->hwdesc->regoff;
 
-	if (pll_clk->rate_table) {
-		/* find count of rates in rate_table */
-		for (len = 0; pll_clk->rate_table[len].rate != 0;) {
-			len++;
-		}
-
-		pll->rate_count = len - 1;
-		pll->rate_table = kmemdup(pll_clk->rate_table,
-		                          pll->rate_count *
-		                          sizeof(struct ingenic_pll_rate_table),
-		                          GFP_KERNEL);
-		WARN(!pll->rate_table,
-		     "%s: could not allocate rate table for %s\n",
-		     __func__, pll_clk->name);
-	}
+	/* Some SoC tables (including X1600) have no sentinel. */
+	while (pll->rate_count < pll_clk->rate_count &&
+	       pll_clk->rate_table[pll->rate_count].rate)
+		pll->rate_count++;
+	if (!pll->rate_count)
+		goto free_pll;
+	pll->rate_table = kmemdup(pll_clk->rate_table,
+				   pll->rate_count * sizeof(*pll->rate_table), GFP_KERNEL);
+	if (!pll->rate_table)
+		goto free_pll;
 
 	clk = clk_register(NULL, &pll->hw);
 	if (IS_ERR(clk)) {
 		pr_err("%s: failed to register pll clock %s : %ld\n",
 		       __func__, pll_clk->dev_name, PTR_ERR(clk));
-		kfree(pll);
-		return;
+		kfree(pll->rate_table);
+		goto free_pll;
 	}
 
 	ingenic_clk_add_lookup(ctx, clk, pll_clk->id);
@@ -162,6 +156,10 @@ static void __init _ingenic_clk_register_pll(struct ingenic_clk_provider *ctx,
 	if (ret)
 		pr_err("%s: failed to register lookup for %s : %d",
 		       __func__, pll_clk->dev_name, ret);
+	return;
+
+free_pll:
+	kfree(pll);
 }
 
 void __init ingenic_clk_register_pll(struct ingenic_clk_provider *ctx,

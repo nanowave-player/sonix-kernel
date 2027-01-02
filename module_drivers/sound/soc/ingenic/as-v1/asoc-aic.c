@@ -83,46 +83,42 @@ EXPORT_SYMBOL_GPL(aic_set_work_mode);
 
 int aic_set_rate(struct device *aic, unsigned long freq, int stream)
 {
-	struct ingenic_aic *ingenic_aic = dev_get_drvdata(aic);
-	unsigned long clk_rate;
+	struct ingenic_aic *ctrl = dev_get_drvdata(aic);
+	struct clk *clk;
+	unsigned long actual;
 	int ret;
 
-	if (stream == STREAM_PLAY) {
-		if (ingenic_aic->rate_t != freq) {
-			ret = clk_set_rate(ingenic_aic->clk_t, freq);
-			if (ret == -EBUSY) {
-				clk_disable_unprepare(ingenic_aic->clk_t);
-				ret = clk_set_rate(ingenic_aic->clk_t, freq);
-				clk_prepare_enable(ingenic_aic->clk_t);
-			}
-			ingenic_aic->rate_t = clk_get_rate(ingenic_aic->clk_t);
-		}
-		clk_rate = ingenic_aic->rate_t;
-	} else if (stream == STREAM_RECORD) {
-		if (ingenic_aic->rate_r != freq) {
-			ret = clk_set_rate(ingenic_aic->clk_r, freq);
-			if (ret == -EBUSY) {
-				clk_disable_unprepare(ingenic_aic->clk_r);
-				ret = clk_set_rate(ingenic_aic->clk_r, freq);
-				clk_prepare_enable(ingenic_aic->clk_r);
-			}
-			ingenic_aic->rate_r = clk_get_rate(ingenic_aic->clk_r);
-		}
-		clk_rate = ingenic_aic->rate_r;
-	} else if (stream == STREAM_COMMON) {
-		if (ingenic_aic->rate != freq) {
-			ret = clk_set_rate(ingenic_aic->clk, freq);
-			if (ret == -EBUSY) {
-				clk_disable_unprepare(ingenic_aic->clk);
-				ret = clk_set_rate(ingenic_aic->clk, freq);
-				clk_prepare_enable(ingenic_aic->clk);
-			}
-			ingenic_aic->rate = clk_get_rate(ingenic_aic->clk);
-		}
-		clk_rate = ingenic_aic->rate;
+	switch (stream) {
+	case STREAM_PLAY:
+		clk = ctrl->clk_t;
+		break;
+	case STREAM_RECORD:
+		clk = ctrl->clk_r;
+		break;
+	case STREAM_COMMON:
+		clk = ctrl->clk;
+		break;
+	default:
+		return -EINVAL;
 	}
+	if (!freq)
+		return -EINVAL;
+	if (!clk)
+		return -ENODEV;
 
-	return clk_rate;
+	/* The divider is not a gate owned by this stream. Never drop
+	 * another consumer's enable reference on -EBUSY. */
+	actual = clk_get_rate(clk);
+	if (actual != freq) {
+		ret = clk_set_rate(clk, freq);
+		if (ret)
+			return ret;
+		actual = clk_get_rate(clk);
+	}
+	/* Fractional dividers may round the requested MCLK. */
+	if (!actual || actual > INT_MAX)
+		return -ERANGE;
+	return actual;
 }
 EXPORT_SYMBOL_GPL(aic_set_rate);
 

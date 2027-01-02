@@ -16,6 +16,7 @@
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/memory.h>
 #include <linux/suspend.h>
 #include <linux/string.h>
@@ -508,7 +509,7 @@ static irqreturn_t dpu_ctrl_irq_handler(int irq, void *data)
 		dbg_irqcnt_inc(dctrl->dbg_irqcnt, stop_disp_ack);
 
 		dctrl->comp_stopped = 1;
-		wake_up_interruptible(&dctrl->wq);
+		wake_up(&dctrl->wq);
 		spin_unlock(&dctrl->irq_lock);
 		return IRQ_HANDLED;
 	}
@@ -632,7 +633,7 @@ static irqreturn_t dpu_ctrl_irq_handler(int irq, void *data)
 		dbg_irqcnt_inc(dctrl->dbg_irqcnt, stop_wrbk_ack);
 		reg_write(dctrl, DC_CLR_ST, DC_CLR_STOP_SRD_ACK);
 		dctrl->srd_stopped = 1;
-		wake_up_interruptible(&dctrl->wq);
+		wake_up(&dctrl->wq);
 		if (cnt < IRQ_P_N) {
 			dev_dbg(dctrl->dev,
 				"DC_STOP_SRD irq came here!!!!!!!!!!!!!!");
@@ -880,21 +881,31 @@ __attribute__((__unused__)) static void wait_slcd_busy(struct dpu_ctrl *dctrl)
 		dev_err(dctrl->dev, "SLCDC wait busy state wrong");
 }
 
-static int wait_dc_state(struct dpu_ctrl *dctrl, uint32_t state, uint32_t flag)
+/* Stop ACK wakes the queue. QCK_STOP can also complete without an IRQ
+ * during early init or resume, so recheck hardware on a short timer. */
+static int wait_dc_stopped(struct dpu_ctrl *dctrl, u32 mask)
 {
-	unsigned long timeout = 20000;
+	ktime_t deadline = ktime_add_ms(ktime_get(), 200);
+	unsigned long status;
+	int ret = 0;
 
-	while (((!(reg_read(dctrl, DC_ST) & state)) == flag) && timeout) {
-		timeout--;
-		udelay(10);
+	if (!(reg_read(dctrl, DC_ST) & mask))
+		return 0;
+	if (in_atomic() || irqs_disabled()) {
+		ret = read_poll_timeout_atomic(reg_read, status, !(status & mask),
+					       10, 200000, false, dctrl, DC_ST);
+	} else {
+		do {
+			ret = wait_event_hrtimeout(dctrl->wq,
+						   !(reg_read(dctrl, DC_ST) & mask),
+						   ms_to_ktime(1));
+		} while (ret && ktime_before(ktime_get(), deadline));
 	}
-	if (timeout <= 0) {
-		printk("LCD wait state timeout! state = 0x%08x, DC_ST = 0x%08lx\n",
-		       state, reg_read(dctrl, DC_ST));
-		return -ETIMEDOUT;
-	}
-
-	return 0;
+	if (!ret)
+		return 0;
+	dev_err_ratelimited(dctrl->dev, "stop timeout mask=%#x status=%#lx\n",
+			    mask, (unsigned long)reg_read(dctrl, DC_ST));
+	return -ETIMEDOUT;
 }
 
 static void ingenicfb_slcd_mcu_init(struct dpu_ctrl *dctrl)
@@ -1482,7 +1493,7 @@ int dpu_ctrl_rdma_stop(struct dpu_ctrl *dctrl, enum stop_mode mode)
 
 	if (mode == QCK_STOP) {
 		reg_write(dctrl, DC_CTRL, DC_QCK_STP_RDMA);
-		return wait_dc_state(dctrl, DC_SRD_WORKING, 0);
+		return wait_dc_stopped(dctrl, DC_SRD_WORKING);
 	} else {
 		dctrl->srd_stopped = 0;
 		reg_write(dctrl, DC_CTRL, DC_GEN_STP_RDMA);
@@ -2148,7 +2159,7 @@ int dpu_ctrl_comp_stop(struct dpu_ctrl *dctrl, enum stop_mode mode)
 
 	if (mode == QCK_STOP) {
 		reg_write(dctrl, DC_CTRL, DC_QCK_STP_CMP);
-		ret = wait_dc_state(dctrl, DC_DIRECT_WORKING | DC_WRBK_WORKING, 0);
+		ret = wait_dc_stopped(dctrl, DC_DIRECT_WORKING | DC_WRBK_WORKING);
 		dctrl->comp_stopped = !ret;
 	} else {
 		dctrl->comp_stopped = 0;
@@ -2388,6 +2399,7 @@ int dpu_ctrl_init(struct dpu_ctrl *dctrl, struct lcd_panel *panel)
 	dev_info(dctrl->dev, "dpu_ctrl_init start!\n");
 
 	spin_lock_init(&dctrl->irq_lock);
+	init_waitqueue_head(&dctrl->wq);
 
 	sprintf(dctrl->clk_name, "gate_lcd");
 	sprintf(dctrl->pclk_name, "div_lcd");
@@ -2446,8 +2458,6 @@ int dpu_ctrl_init(struct dpu_ctrl *dctrl, struct lcd_panel *panel)
 		if (ret < 0)
 			goto err_comp_desc;
 	}
-
-	init_waitqueue_head(&dctrl->wq);
 
 	dpu_ctrl_rdma_stop(dctrl, QCK_STOP); //关闭rdma
 	dpu_ctrl_comp_stop(dctrl, QCK_STOP); //关闭composer

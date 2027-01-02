@@ -72,9 +72,6 @@ struct ingenic_aic {
 	struct clk **gates; /* indexed like priv, NULL for dividers and muxes */
 	struct clk *clk_t;
 	struct clk *clk_r;
-	int rate;
-	int rate_t;
-	int rate_r;
 	unsigned long suspend_off;	/* priv[] clocks the suspend turned off */
 	/*for interrupt*/
 	int irqno;
