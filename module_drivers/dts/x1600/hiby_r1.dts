@@ -19,6 +19,7 @@
 /dts-v1/;
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/input/gpio-keys.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include "x1600.dtsi"
@@ -68,6 +69,8 @@
 			label = "power";
 			linux,code = <KEY_POWER>;
 			gpios = <&gpc 31 GPIO_ACTIVE_LOW INGENIC_GPIO_PULLEN>;	/* pull, as on 4.4 */
+			debounce-interval = <20>;
+			wakeup-event-action = <EV_ACT_ASSERTED>;
 			wakeup-source;
 		};
 
@@ -75,6 +78,8 @@
 			label = "next";
 			linux,code = <KEY_NEXTSONG>;
 			gpios = <&gpc 28 GPIO_ACTIVE_HIGH INGENIC_GPIO_NOBIAS>;
+			debounce-interval = <20>;
+			wakeup-event-action = <EV_ACT_ASSERTED>;
 			wakeup-source;
 		};
 	};
@@ -192,8 +197,8 @@
 		hiby,switch = "headset";
 		mic-supply = <&reg_mic>;
 		poll-interval = <10>;
-		hiby,play-pause-mv = <0 80>;
-		hiby,volume-up-mv = <80 250>;
+		hiby,play-pause-mv = <0 50>;
+		hiby,volume-up-mv = <50 250>;
 		hiby,volume-down-mv = <350 550>;
 		hiby,hold-ms = <500>;
 		hiby,repeat-ms = <200>;

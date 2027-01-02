@@ -58,19 +58,22 @@
 
 #define CST8XX_RESET_WAIT_MS	200
 
+#define CST8XX_ID_ATTEMPTS	5
+
 struct cst8xx {
 	struct i2c_client *client;
 	struct input_dev *input;
 	struct touchscreen_properties props;
 	struct gpio_desc *reset;
 	struct regulator *vdd;
-	struct work_struct resume_work;
-#if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_SUSPEND)
-	struct delayed_work deferred_wake;
-#endif
+	struct delayed_work resume_work;
 	struct lcd_device *blank_lcd;	/* screen on/off from fb_blank() */
 	struct mutex lock;		// asleep, and the power around it
 	bool asleep;
+	/* Serialize LCD requests with system PM, independently of the worker. */
+	struct mutex state_lock;
+	bool display_off;
+	bool suspended;
 	u8 chip_id;
 	bool down[CST8XX_MAX_CONTACTS];	// reported down
 	u8 frames[CST8XX_MAX_CONTACTS];	// frames since a contact was reported
@@ -200,7 +203,7 @@ out:
 	mutex_unlock(&ts->lock);
 }
 
-// Powers the panel, resets it and waits up to 1 s for its chip ID.
+// Powers the panel, resets it and retries the chip ID read.
 static void cst8xx_wake(struct cst8xx *ts)
 {
 	u8 id;
@@ -209,6 +212,8 @@ static void cst8xx_wake(struct cst8xx *ts)
 	mutex_lock(&ts->lock);
 	if (!ts->asleep)
 		goto out;
+	r1_min("touch released");
+	r1_event(R1_TOUCH, "touch released");
 	r1_event(R1_TOUCH, "+ touch vdd on");
 	ret = regulator_enable(ts->vdd);
 	r1_event(R1_TOUCH, "- touch vdd on rc=%d", ret);
@@ -219,57 +224,64 @@ static void cst8xx_wake(struct cst8xx *ts)
 	r1_event(R1_TOUCH, "+ touch reset");
 	cst8xx_reset(ts);
 	r1_event(R1_TOUCH, "- touch reset");
-	for (i = 0; i < 5; i++) {
+	for (i = 0; i < CST8XX_ID_ATTEMPTS; i++) {
 		if (!cst8xx_read(ts, CST8XX_REG_CHIP_ID, &id, 1) && id == ts->chip_id)
 			break;
-		msleep(200);
+		if (i + 1 < CST8XX_ID_ATTEMPTS)
+			msleep(200);
+	}
+	if (i == CST8XX_ID_ATTEMPTS) {
+		dev_warn_ratelimited(&ts->client->dev, "chip ID unavailable, keeping touch IRQ off\n");
+		gpiod_set_value_cansleep(ts->reset, 1);
+		r1_display_call(R1_TOUCH, "touch rollback", regulator_disable(ts->vdd));
+		goto out;
 	}
 	ts->asleep = false;
 	enable_irq(ts->client->irq);
-	r1_event(R1_TOUCH, "touch irq enabled chip_ok=%d", i < 5);
+	r1_event(R1_TOUCH, "touch irq enabled chip_ok=1");
 out:
 	mutex_unlock(&ts->lock);
 }
 
 static void cst8xx_resume_work(struct work_struct *work)
 {
-	cst8xx_wake(container_of(work, struct cst8xx, resume_work));
-}
-
-#if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_SUSPEND)
-static void cst8xx_deferred_wake(struct work_struct *work)
-{
 	struct cst8xx *ts = container_of(to_delayed_work(work), struct cst8xx,
-					  deferred_wake);
+					  resume_work);
 
-	r1_event(R1_TOUCH, "touch released");
-	schedule_work(&ts->resume_work);
+	cst8xx_wake(ts);
 }
-#endif
 
-/* Both system resume and LCD unblank can request a wake. Neither may
- * bypass isolation, and a new blank must cancel both stages in order. */
+/* Zero delay runs the same worker immediately. Duplicate LCD and PM
+ * requests share the pending timer and cannot bypass the resume delay. */
 static void cst8xx_queue_wake(struct cst8xx *ts)
 {
-#if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_SUSPEND)
 	unsigned long delay = r1_defer_left(R1_TOUCH);
 
-	if (delay) {
+	if (schedule_delayed_work(&ts->resume_work, delay) && delay) {
 		r1_event(R1_TOUCH, "touch deferred ms=%u", jiffies_to_msecs(delay));
-		schedule_delayed_work(&ts->deferred_wake, delay);
-		return;
+		r1_min("touch wait=%u", jiffies_to_msecs(delay));
 	}
-#endif
-	schedule_work(&ts->resume_work);
 }
 
 static void cst8xx_cancel_wake(struct cst8xx *ts)
 {
-#if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_SUSPEND)
-	if (cancel_delayed_work_sync(&ts->deferred_wake))
-		r1_event(R1_TOUCH, "touch deferred wake cancelled");
-#endif
-	cancel_work_sync(&ts->resume_work);
+	if (cancel_delayed_work_sync(&ts->resume_work)) {
+		r1_min("touch cancelled");
+		r1_event(R1_TOUCH, "touch wake cancelled");
+	}
+}
+
+/* Keep the last LCD request across suspend, including USB-only wakes.
+ * The worker takes only ts->lock, so cancellation here can wait for it. */
+static void cst8xx_apply_state(struct cst8xx *ts)
+{
+	lockdep_assert_held(&ts->state_lock);
+	if (ts->display_off || ts->suspended) {
+		cst8xx_cancel_wake(ts);
+		cst8xx_sleep(ts);
+	} else {
+		cst8xx_queue_wake(ts);
+	}
 }
 
 /*
@@ -280,12 +292,12 @@ static int cst8xx_blank_set_power(struct lcd_device *lcd, int power)
 {
 	struct cst8xx *ts = lcd_get_data(lcd);
 
-	if (power == LCD_POWER_ON) {
-		cst8xx_queue_wake(ts);
-	} else if (power == LCD_POWER_OFF) {
-		cst8xx_cancel_wake(ts);
-		cst8xx_sleep(ts);
-	}
+	if (power != LCD_POWER_ON && power != LCD_POWER_OFF)
+		return 0;
+	mutex_lock(&ts->state_lock);
+	ts->display_off = power == LCD_POWER_OFF;
+	cst8xx_apply_state(ts);
+	mutex_unlock(&ts->state_lock);
 	return 0;
 }
 
@@ -326,10 +338,8 @@ static int cst8xx_probe(struct i2c_client *client)
 		return -ENOMEM;
 	ts->client = client;
 	mutex_init(&ts->lock);
-	INIT_WORK(&ts->resume_work, cst8xx_resume_work);
-#if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_SUSPEND)
-	INIT_DELAYED_WORK(&ts->deferred_wake, cst8xx_deferred_wake);
-#endif
+	mutex_init(&ts->state_lock);
+	INIT_DELAYED_WORK(&ts->resume_work, cst8xx_resume_work);
 	i2c_set_clientdata(client, ts);
 
 	// Held in reset until powered.
@@ -348,15 +358,16 @@ static int cst8xx_probe(struct i2c_client *client)
 		return ret;
 	cst8xx_reset(ts);
 
-	// Chip ID, firmware version and vendor ID, within 1 s.
-	for (i = 0; i < 5; i++) {
+	// Chip ID, firmware version and vendor ID, with bounded retries.
+	for (i = 0; i < CST8XX_ID_ATTEMPTS; i++) {
 		if (!cst8xx_read(ts, CST8XX_REG_CHIP_ID, &info[0], 1) &&
 		    !cst8xx_read(ts, CST8XX_REG_FW_VER, &info[1], 1) &&
 		    !cst8xx_read(ts, CST8XX_REG_VENDOR_ID, &info[2], 1))
 			break;
-		msleep(200);
+		if (i + 1 < CST8XX_ID_ATTEMPTS)
+			msleep(200);
 	}
-	if (i == 5)
+	if (i == CST8XX_ID_ATTEMPTS)
 		dev_warn(dev, "no answer to the chip ID read\n");
 	ts->chip_id = info[0];
 	dev_info(dev, "chip 0x%02x, firmware 0x%02x, vendor 0x%02x\n", info[0], info[1], info[2]);
@@ -400,8 +411,10 @@ static int cst8xx_suspend(struct device *dev)
 {
 	struct cst8xx *ts = i2c_get_clientdata(to_i2c_client(dev));
 
-	cst8xx_cancel_wake(ts);
-	cst8xx_sleep(ts);
+	mutex_lock(&ts->state_lock);
+	ts->suspended = true;
+	cst8xx_apply_state(ts);
+	mutex_unlock(&ts->state_lock);
 	return 0;
 }
 
@@ -409,7 +422,10 @@ static int cst8xx_resume(struct device *dev)
 {
 	struct cst8xx *ts = i2c_get_clientdata(to_i2c_client(dev));
 
-	cst8xx_queue_wake(ts);
+	mutex_lock(&ts->state_lock);
+	ts->suspended = false;
+	cst8xx_apply_state(ts);
+	mutex_unlock(&ts->state_lock);
 	return 0;
 }
 

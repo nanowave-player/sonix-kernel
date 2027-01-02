@@ -206,6 +206,7 @@
 #define POLL_MS			500
 #define POLL_SLOW_MS		10000	// with the VBUS interrupt, when settled
 #define PLUG_SETTLE		10	// polls on VBUS before the charge current is set (5 s)
+#define VBUS_DEBOUNCE_MS	40
 #define VBUS_READS		10	// polls reading VBUS after the interrupt (5 s)
 
 // --- the SoC ID --------------------------------------------------------------
@@ -483,6 +484,9 @@ struct axp2101 {
 	u8 warn_level;			// REG1Ah bits 7..4
 
 	u8 usb_online;
+#ifdef R1_MIN_TRACE
+	int last_charge;
+#endif
 	u8 plug_count;			// polls on VBUS, up to PLUG_SETTLE
 
 	struct power_supply *bat;
@@ -1314,9 +1318,12 @@ static const struct power_supply_desc axp2101_ac_desc = {
 // With the interrupt VBUS is read only for VBUS_READS polls after it fired
 // (and at probe): the PMIC signals VBUS inserted before VBUS good is set, so
 // one read at once can miss it. Otherwise the poll only counts the settle.
-static void axp_check_vbus(struct axp2101 *axp)
+// Return the sampled STATUS1 for the battery check, or a negative value
+// when no usable sample is available.
+static int axp_check_vbus(struct axp2101 *axp)
 {
 	unsigned int reads = READ_ONCE(axp->vbus_reads);
+	int sample = -ENODATA;
 	u8 status, online = axp->usb_online;
 
 	if (!axp->has_irq || reads) {
@@ -1324,11 +1331,21 @@ static void axp_check_vbus(struct axp2101 *axp)
 		if (reads)
 			cmpxchg(&axp->vbus_reads, reads, reads - 1);
 		if (axp_read(axp, AXP_STATUS1, &status, 1) < 0)
-			return;
+			return -EIO;
 		online = !!(status & STATUS1_VBUS_GOOD);
+		/* Reject brief VBUS glitches without delaying stable polls. */
+		if (online != axp->usb_online) {
+			msleep(VBUS_DEBOUNCE_MS);
+			if (axp_read(axp, AXP_STATUS1, &status, 1) < 0)
+				return -EIO;
+			if (online != !!(status & STATUS1_VBUS_GOOD))
+				return status;
+		}
+		sample = status;
 	}
 	if (online != axp->usb_online) {
 		axp->usb_online = online;
+		r1_min("charge vbus=%d", online);
 		axp->plug_count = 0;
 		power_supply_changed(axp->ac);
 		power_supply_changed(axp->usb);
@@ -1338,6 +1355,7 @@ static void axp_check_vbus(struct axp2101 *axp)
 		    axp->charge_current_set)
 			axp_set_charge_current(axp, axp->charge_current);
 	}
+	return sample;
 }
 
 // The next poll: POLL_MS without the interrupt, and with it while something
@@ -1367,11 +1385,25 @@ static void axp_battery_check(struct work_struct *work)
 	struct axp2101 *axp = container_of(work, struct axp2101, work.work);
 	u8 buf[2] = { 0, 0 };
 	bool present;
+	int status1;
 
-	axp_check_vbus(axp);
+	status1 = axp_check_vbus(axp);
 
 	if (axp_read(axp, AXP_STATUS2, buf, 1) < 0)
 		goto requeue;
+#ifdef R1_MIN_TRACE
+	/* AXP_STATUS2: current direction and charging phase, plus policy flags. */
+	{
+		int state = 0x400 | (buf[0] & 0x67) | (READ_ONCE(axp->charging_off) << 8) |
+			    (axp->held << 9);
+
+		if (state != axp->last_charge) {
+			axp->last_charge = state;
+			r1_min("charge axp=%02x vbus=%d disabled=%d held=%d",
+			       state & 0x67, axp->usb_online, !!(state & 0x100), !!(state & 0x200));
+		}
+	}
+#endif
 	if ((buf[0] & 0x07) == 4) {
 		// Done for more than a second.
 		if (ktime_ms_delta(ktime_get(), axp->full_last) > 1000)
@@ -1382,9 +1414,12 @@ static void axp_battery_check(struct work_struct *work)
 	}
 
 	if (axp->chip_b) {
-		if (axp_read(axp, AXP_STATUS1, buf, 1) < 0)
-			goto requeue;
-		present = buf[0] & STATUS1_BAT_PRESENT;
+		if (status1 < 0) {
+			if (axp_read(axp, AXP_STATUS1, buf, 1) < 0)
+				goto requeue;
+			status1 = buf[0];
+		}
+		present = status1 & STATUS1_BAT_PRESENT;
 	} else {
 		if (axp_read(axp, AXP_VBAT_H, buf, 2) < 0)
 			goto requeue;
@@ -1435,7 +1470,7 @@ static int axp_write(struct axp2101 *axp, u8 reg, const u8 *buf, u8 len)
 static irqreturn_t axp2101_irq(int irq, void *data)
 {
 	struct axp2101 *axp = data;
-	u8 status[3];
+	u8 status[3], events = 0;
 	int i;
 
 	for (i = 0; i < 4; i++) {
@@ -1443,12 +1478,17 @@ static irqreturn_t axp2101_irq(int irq, void *data)
 			break;
 		if (!(status[0] | status[1] | status[2]))
 			break;
+		events |= status[1] & (IRQ1_VBUS_INSERT | IRQ1_VBUS_REMOVE);
 		if (axp_write(axp, AXP_IRQ_STATUS0, status, sizeof(status)) < 0)
 			break;
 	}
 
 	WRITE_ONCE(axp->vbus_reads, VBUS_READS);
-	pm_wakeup_event(axp->dev, 0);
+	if (events) {
+		r1_min("vbus irq insert=%d remove=%d", !!(events & IRQ1_VBUS_INSERT),
+		       !!(events & IRQ1_VBUS_REMOVE));
+		pm_wakeup_event(axp->dev, VBUS_DEBOUNCE_MS + POLL_MS);
+	}
 	mod_delayed_work(system_freezable_wq, &axp->work, 0);
 	return IRQ_HANDLED;
 }
@@ -1929,7 +1969,10 @@ static int axp2101_resume(struct device *dev)
 #ifdef CONFIG_SONIX_RESUME_DEBUG
 	axp_resume_rails(axp, "resume");
 #endif
-	queue_delayed_work(system_freezable_wq, &axp->work, msecs_to_jiffies(POLL_MS));
+	/* Restoring the IRQ mask clears latched edges. Re-sample even if
+	 * no interrupt reached the handler while the bus was suspended. */
+	WRITE_ONCE(axp->vbus_reads, VBUS_READS);
+	mod_delayed_work(system_freezable_wq, &axp->work, 0);
 	return 0;
 }
 

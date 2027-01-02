@@ -6,6 +6,15 @@
 #include <linux/types.h>
 #include <linux/compiler_attributes.h>
 
+/* Release-only breadcrumbs, independent of the detailed trace hooks. */
+#if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_PSTORE_CONSOLE) && \
+	IS_BUILTIN(CONFIG_PSTORE_RAM) && !defined(CONFIG_SONIX_RESUME_DEBUG)
+#define R1_MIN_TRACE
+void r1_min(const char *fmt, ...) __printf(1, 2);
+#else
+#define r1_min(...) do { } while (0)
+#endif
+
 enum r1_trace_group {
 	R1_PANEL = 8, R1_DPU, R1_PWM, R1_LED, R1_OST, R1_SLEEP, R1_TOUCH, R1_SD, R1_GROUPS
 };

@@ -1228,7 +1228,9 @@ static void ingenic_mmc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 		if (delay) {
 			r1_event(R1_SD, "sd deferred ms=%u", jiffies_to_msecs(delay));
+			r1_min("sd wait=%u", jiffies_to_msecs(delay));
 			msleep(jiffies_to_msecs(delay));
+			r1_min("sd released");
 			r1_event(R1_SD, "sd released");
 		}
 	}

@@ -32,10 +32,10 @@
 #include <linux/delay.h>
 #include <linux/fb.h>
 #include <linux/gpio/consumer.h>
-#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/lcd.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
@@ -91,7 +91,7 @@ struct hiby_panel {
 	bool supplies_on;		/* LG35583: both enabled, by this driver */
 	bool shut_down;			/* system going down: stays off */
 	bool asleep;			/* blanked, but in Sleep In, powered */
-	unsigned long asleep_since;	/* jiffies */
+	ktime_t wake_ready;
 };
 
 /* --- bit-banged SPI ---------------------------------------------------- */
@@ -592,7 +592,7 @@ static void r1_sleep(struct hiby_panel *p)
 	}
 	msleep(5);
 	pins_select(p, p->pins_sleep);
-	p->asleep_since = jiffies;
+	p->wake_ready = ktime_add_ms(ktime_get_boottime(), SLEEP_IN_OUT_MS);
 }
 
 /*
@@ -602,10 +602,11 @@ static void r1_sleep(struct hiby_panel *p)
  */
 static void r1_wake(struct hiby_panel *p)
 {
-	unsigned long ready = p->asleep_since + msecs_to_jiffies(SLEEP_IN_OUT_MS);
+	s64 wait;
 
-	if (time_before(jiffies, ready))
-		msleep(jiffies_to_msecs(ready - jiffies));
+	/* A signed delta cannot wrap if the deadline passes before sleep. */
+	while ((wait = ktime_us_delta(p->wake_ready, ktime_get_boottime())) > 0)
+		fsleep(wait);
 
 	pins_select(p, p->pins_default);
 	if (p->st7701s) {
@@ -632,14 +633,13 @@ static void r1_wake(struct hiby_panel *p)
  * backlight_enable() turns it on: the core's FB_EVENT_BLANK handler just
  * toggles the blank bit. The level stays whatever was last written.
  */
-static int panel_power(struct hiby_panel *p, int power, bool may_sleep)
+static int panel_power_locked(struct hiby_panel *p, int power, bool may_sleep)
 {
 	int ret = 0;
 
+	lockdep_assert_held(&p->lock);
 	may_sleep = may_sleep && p->model == PANEL_R1;
 
-	r1_event(R1_PANEL, "+ panel lock target=%d", power);
-	mutex_lock(&p->lock);
 	r1_event(R1_PANEL, "- panel lock old=%d asleep=%d st7701s=%d",
 		 p->power, p->asleep, p->st7701s);
 	if (POWER_IS_ON(power) && p->shut_down) {
@@ -670,8 +670,18 @@ static int panel_power(struct hiby_panel *p, int power, bool may_sleep)
 	}
 	if (!ret)
 		p->power = power;
-	mutex_unlock(&p->lock);
 	r1_event(R1_PANEL, "panel done rc=%d", ret);
+	return ret;
+}
+
+static int panel_power(struct hiby_panel *p, int power, bool may_sleep)
+{
+	int ret;
+
+	r1_event(R1_PANEL, "+ panel lock target=%d", power);
+	mutex_lock(&p->lock);
+	ret = panel_power_locked(p, power, may_sleep);
+	mutex_unlock(&p->lock);
 	return ret;
 }
 
@@ -685,6 +695,7 @@ static int hiby_panel_get_power(struct lcd_device *lcd)
 {
 	struct hiby_panel *p = lcd_get_data(lcd);
 
+	guard(mutex)(&p->lock);
 	return p->power;
 }
 
@@ -726,6 +737,9 @@ static void hiby_panel_blank(struct lcd_panel *panel, int blank_mode)
 	struct hiby_panel *p = container_of(panel, struct hiby_panel,
 					    lcd_panel);
 
+	/* ingenicfb stops scan-out for every mode except UNBLANK. */
+	if (blank_mode != FB_BLANK_UNBLANK)
+		blank_mode = FB_BLANK_POWERDOWN;
 	panel_power(p, blank_mode, READ_ONCE(blank_sleep));
 }
 
@@ -989,15 +1003,17 @@ static int hiby_panel_suspend(struct device *dev)
 	struct hiby_panel *p = dev_get_drvdata(dev);
 
 	/* a panel the framebuffer blanked stays off across the suspend */
+	guard(mutex)(&p->lock);
 	p->power_at_suspend = p->power;
-	return hiby_panel_set_power(p->lcd, FB_BLANK_POWERDOWN);
+	return panel_power_locked(p, FB_BLANK_POWERDOWN, false);
 }
 
 static int hiby_panel_resume(struct device *dev)
 {
 	struct hiby_panel *p = dev_get_drvdata(dev);
 
-	return hiby_panel_set_power(p->lcd, p->power_at_suspend);
+	guard(mutex)(&p->lock);
+	return panel_power_locked(p, p->power_at_suspend, false);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(hiby_panel_pm_ops, hiby_panel_suspend,

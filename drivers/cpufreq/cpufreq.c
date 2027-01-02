@@ -800,6 +800,12 @@ static ssize_t show_scaling_governor(struct cpufreq_policy *policy, char *buf)
 	return -EINVAL;
 }
 
+#ifdef CONFIG_DT_HIBY_R1
+/* Protected by the policy write lock. Even writing performance again
+ * during the resume hold supersedes the saved governor. */
+static bool r1_governor_override;
+#endif
+
 /*
  * store_scaling_governor - store policy for the specified CPU
  */
@@ -834,6 +840,10 @@ static ssize_t store_scaling_governor(struct cpufreq_policy *policy,
 		module_put(new_gov->owner);
 	}
 
+#ifdef CONFIG_DT_HIBY_R1
+	if (!ret && !policy->cpu)
+		r1_governor_override = true;
+#endif
 	return ret ? ret : count;
 }
 
@@ -1969,6 +1979,116 @@ int cpufreq_generic_suspend(struct cpufreq_policy *policy)
 EXPORT_SYMBOL(cpufreq_generic_suspend);
 
 #ifdef CONFIG_DT_HIBY_R1
+/* Switch before freezing userspace. Keep the existing maximum-frequency
+ * hold while the governor itself is stopped by CPUFreq suspend. */
+static unsigned int r1_resume_seconds = 30;
+static struct cpufreq_governor *r1_saved_gov;
+
+static int r1_set_seconds(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 1, 60);
+}
+
+static const struct kernel_param_ops r1_seconds_ops = {
+	.set = r1_set_seconds,
+	.get = param_get_uint,
+};
+module_param_cb(r1_resume_seconds, &r1_seconds_ops, &r1_resume_seconds, 0644);
+MODULE_PARM_DESC(r1_resume_seconds, "R1 performance governor hold after resume (1-60 seconds)");
+
+static void r1_restore_governor(struct work_struct *work)
+{
+	struct cpufreq_governor *saved = r1_saved_gov;
+	struct cpufreq_policy *policy __free(put_cpufreq_policy) = cpufreq_cpu_get(0);
+
+	if (!saved)
+		return;
+	r1_saved_gov = NULL;
+	if (policy) {
+		guard(cpufreq_policy_write)(policy);
+
+		/* Do not overwrite an explicit governor change during the hold. */
+		if (!r1_governor_override && !policy_is_inactive(policy) && policy->governor &&
+		    !strcmp(policy->governor->name, "performance")) {
+			int ret = cpufreq_set_policy(policy, saved, CPUFREQ_POLICY_UNKNOWN);
+
+			if (ret)
+				pr_warn("R1 restore %s failed: %d\n", saved->name, ret);
+			r1_min("governor restore=%s rc=%d", saved->name, ret);
+		}
+	}
+	module_put(saved->owner);
+}
+static DECLARE_DELAYED_WORK(r1_restore_work, r1_restore_governor);
+
+static bool r1_select_performance(void)
+{
+	struct cpufreq_policy *policy __free(put_cpufreq_policy) = cpufreq_cpu_get(0);
+	struct cpufreq_governor *perf, *old;
+	int ret;
+
+	if (!policy)
+		return false;
+	guard(cpufreq_policy_write)(policy);
+	old = policy->governor;
+	if (!old || policy_is_inactive(policy))
+		return false;
+	if (r1_governor_override && r1_saved_gov) {
+		module_put(r1_saved_gov->owner);
+		r1_saved_gov = NULL;
+	}
+	r1_governor_override = false;
+	if (!strcmp(old->name, "performance"))
+		return true;
+
+	/* A different governor was selected since the last resume. */
+	if (r1_saved_gov) {
+		module_put(r1_saved_gov->owner);
+		r1_saved_gov = NULL;
+	}
+	perf = get_governor("performance");
+	if (!perf)
+		return false;
+	if (!try_module_get(old->owner)) {
+		module_put(perf->owner);
+		return false;
+	}
+	ret = cpufreq_set_policy(policy, perf, CPUFREQ_POLICY_UNKNOWN);
+	module_put(perf->owner);
+	if (ret) {
+		module_put(old->owner);
+		return false;
+	}
+	r1_saved_gov = old;
+	r1_min("governor %s->performance khz=%u", old->name, policy->cur);
+	return true;
+}
+
+/* system_transition_mutex serializes suspend attempts. Drain the previous
+ * worker before touching its saved reference, without holding policy locks. */
+void cpufreq_r1_perf_prepare(void)
+{
+	cancel_delayed_work_sync(&r1_restore_work);
+	if (r1_select_performance())
+		msleep(500);
+	else
+		pr_warn("R1 performance governor unavailable\n");
+}
+
+void cpufreq_r1_perf_finish(bool resumed)
+{
+	unsigned int seconds = READ_ONCE(r1_resume_seconds);
+
+	if (!r1_saved_gov)
+		return;
+	if (!resumed) {
+		r1_restore_governor(NULL);
+		return;
+	}
+	r1_min("governor hold=%us", seconds);
+	schedule_delayed_work(&r1_restore_work, seconds * HZ);
+}
+
 static bool r1_hold_max;
 static bool r1_restart_pending;
 

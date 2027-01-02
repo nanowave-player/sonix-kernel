@@ -2555,8 +2555,21 @@ int dpu_ctrl_suspend(struct dpu_ctrl *dctrl)
 
 int dpu_ctrl_resume(struct dpu_ctrl *dctrl)
 {
-	r1_display_call(R1_DPU, "dpu pclk", clk_prepare_enable(dctrl->pclk));
-	r1_display_call(R1_DPU, "dpu clk", clk_prepare_enable(dctrl->clk));
+	int ret;
+
+	r1_event(R1_DPU, "+ dpu pclk");
+	ret = clk_prepare_enable(dctrl->pclk);
+	r1_event(R1_DPU, "- dpu pclk rc=%d", ret);
+	if (ret)
+		return ret;
+
+	r1_event(R1_DPU, "+ dpu clk");
+	ret = clk_prepare_enable(dctrl->clk);
+	r1_event(R1_DPU, "- dpu clk rc=%d", ret);
+	if (ret) {
+		clk_disable_unprepare(dctrl->pclk);
+		return ret;
+	}
 
 	/*!! dpu must not enabled before dsi UNBLANK.*/
 	if ((dctrl->panel->lcd_type == LCD_TYPE_MIPI_SLCD ||

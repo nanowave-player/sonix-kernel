@@ -1,4 +1,6 @@
+#include <linux/bitmap.h>
 #include <linux/kernel.h>
+#include <linux/r1_resume_trace.h>
 #include <linux/printk.h>
 #include <linux/io.h>
 #include <soc/base.h>
@@ -128,16 +130,33 @@ int jzgpio_set_func(int port, enum gpio_function func, unsigned long pins)
 }
 EXPORT_SYMBOL(jzgpio_set_func);
 
+#ifdef CONFIG_DT_HIBY_R1
+static const char *r1_wake_source(int port, int pin)
+{
+	if (port == 2 && pin == 31)
+		return "power";
+	if (port == 2 && pin == 28)
+		return "next";
+	if (port == 1 && pin == 23)
+		return "pmic-vbus";
+	return "other";
+}
+#endif
+
 void show_gpio_wakeup_sources(int port)
 {
-	int i;
+	unsigned int mask = gpio_read(port, PXMSK);
+	unsigned long pending = gpio_read(port, PXFLG) & ~mask;
+	int pin;
 
-	unsigned int msk = gpio_read(port, PXMSK);
-	unsigned int flag = gpio_read(port, PXFLG);
+	for_each_set_bit(pin, &pending, 32) {
+#ifdef CONFIG_DT_HIBY_R1
+		const char *source = r1_wake_source(port, pin);
 
-	for (i = 0; i < 32; ++i) {
-		if ((flag & (1 << i)) && !(msk & (1 << i)))
-			printk(KERN_ERR "WAKE UP: GPIO_P%c%02d\n", 'A' + port,
-			       i);
+		pr_info("WAKE UP: GPIO_P%c%02d (%s)\n", 'A' + port, pin, source);
+		r1_min("wake P%c%d %s", 'A' + port, pin, source);
+#else
+		pr_info("WAKE UP: GPIO_P%c%02d\n", 'A' + port, pin);
+#endif
 	}
 }

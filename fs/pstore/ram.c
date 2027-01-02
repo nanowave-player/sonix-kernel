@@ -453,6 +453,32 @@ static struct ramoops_context oops_cxt = {
 	},
 };
 
+#ifdef R1_MIN_TRACE
+#include <linux/math64.h>
+#include <linux/timekeeping.h>
+
+/* No printk or flash I/O. Monotonic time excludes sleep and is unaffected
+ * by wall clock corrections during resume. */
+void notrace r1_min(const char *fmt, ...)
+{
+	struct persistent_ram_zone *zone = READ_ONCE(oops_cxt.cprz);
+	char buf[112];
+	va_list ap;
+	int len;
+
+	if (!zone)
+		return;
+	len = scnprintf(buf, sizeof(buf), "\nR1MIN ms=%llu ",
+			div_u64(ktime_get_mono_fast_ns(), NSEC_PER_MSEC));
+	va_start(ap, fmt);
+	len += vscnprintf(buf + len, sizeof(buf) - len - 1, fmt, ap);
+	va_end(ap);
+	buf[len++] = '\n';
+	persistent_ram_write(zone, buf, len);
+}
+EXPORT_SYMBOL_GPL(r1_min);
+#endif
+
 #if defined(CONFIG_SONIX_RESUME_DEBUG)
 #include <linux/math64.h>
 #include <linux/sched/signal.h>

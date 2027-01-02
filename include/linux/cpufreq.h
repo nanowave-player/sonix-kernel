@@ -517,9 +517,13 @@ cpufreq_verify_within_cpu_limits(struct cpufreq_policy_data *policy)
 }
 
 #if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_CPU_FREQ)
+void cpufreq_r1_perf_prepare(void);
+void cpufreq_r1_perf_finish(bool resumed);
 void cpufreq_r1_suspend_begin(void);
 void cpufreq_r1_resume_end(void);
 #else
+static inline void cpufreq_r1_perf_prepare(void) {}
+static inline void cpufreq_r1_perf_finish(bool resumed) {}
 static inline void cpufreq_r1_suspend_begin(void) {}
 static inline void cpufreq_r1_resume_end(void) {}
 #endif

@@ -931,27 +931,6 @@ static int ingenicfb_pan_display(struct fb_var_screeninfo *var, struct fb_info *
 	return 0;
 }
 
-static int ingenicfb_do_resume(struct ingenicfb_device *fbdev)
-{
-	struct dpu_ctrl *dctrl = &fbdev->dctrl;
-	int ret = 0;
-
-	ret = dpu_ctrl_resume(dctrl);
-	dctrl->blank = 0;
-	return ret;
-}
-
-static int ingenicfb_do_suspend(struct ingenicfb_device *fbdev)
-{
-	struct dpu_ctrl *dctrl = &fbdev->dctrl;
-	int ret = 0;
-
-	ret = dpu_ctrl_suspend(dctrl);
-	dctrl->blank = 1;
-
-	return ret;
-}
-
 static int ingenicfb_blank(int blank_mode, struct fb_info *info)
 {
 	struct ingenicfb_device *fbdev = info->par;
@@ -979,8 +958,11 @@ static int ingenicfb_blank(int blank_mode, struct fb_info *info)
 	if (off && panel_hook)
 		panel->ops->blank(panel, blank_mode);
 
-	if (off != !!fbdev->dctrl.blank)
-		ret = off ? ingenicfb_do_suspend(fbdev) : ingenicfb_do_resume(fbdev);
+	if (off != !!fbdev->dctrl.blank) {
+		ret = off ? dpu_ctrl_suspend(&fbdev->dctrl) : dpu_ctrl_resume(&fbdev->dctrl);
+		if (!ret)
+			fbdev->dctrl.blank = off;
+	}
 
 	r1_event(R1_DPU, "display controller rc=%d", ret);
 	if (!off && !ret && panel_hook)

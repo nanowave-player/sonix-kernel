@@ -632,6 +632,9 @@ static int enter_state(suspend_state_t state)
 	if (state == PM_SUSPEND_TO_IDLE)
 		s2idle_begin();
 
+	if (state == PM_SUSPEND_MEM)
+		cpufreq_r1_perf_prepare();
+
 	if (sync_on_suspend_enabled) {
 		trace_suspend_resume(TPS("sync_filesystems"), 0, true);
 
@@ -664,6 +667,8 @@ static int enter_state(suspend_state_t state)
 	suspend_finish();
 	r1_pm_trace("finish done");
  Unlock:
+	if (state == PM_SUSPEND_MEM)
+		cpufreq_r1_perf_finish(!error);
 	mutex_unlock(&system_transition_mutex);
 	return error;
 }

@@ -634,6 +634,7 @@ static u64 r1_io_ready;
 void r1_resume_start(void)
 {
 	r1_io_ready = get_jiffies_64() + 2 * HZ;
+	r1_min("resume");
 }
 
 unsigned long r1_defer_left(enum r1_trace_group group)

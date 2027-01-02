@@ -14,6 +14,7 @@
 #include <linux/i2c.h>
 #include <linux/gfp.h>
 #include <linux/kernel.h>
+#include <linux/r1_resume_trace.h>
 #include <linux/module.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -618,8 +619,10 @@ static void cw_update_status(struct cw_battery *cw_bat)
 			status = POWER_SUPPLY_STATUS_CHARGING;
 	}
 
-	if (cw_bat->status != status)
+	if (cw_bat->status != status) {
+		r1_min("charge cw=%d attached=%d", status, cw_bat->charger_attached);
 		cw_bat->battery_changed = true;
+	}
 	cw_bat->status = status;
 }
 
