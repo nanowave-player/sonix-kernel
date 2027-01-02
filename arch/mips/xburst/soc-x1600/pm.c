@@ -1,4 +1,6 @@
 #include <linux/r1_resume_trace.h>
+#include <linux/jiffies.h>
+#include <linux/export.h>
 #include <linux/init.h>
 #include <linux/pm.h>
 #include <linux/suspend.h>
@@ -623,12 +625,42 @@ static noinline void cpu_sleep(void)
 	TCSM_PCHAR('F');
 }
 
+#if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_SUSPEND)
+/* Starting touch and the SD slot alongside the LCD reset can hang the R1.
+ * Share one deadline, not two consecutive delays. Set with IRQs off before
+ * device resume; use 64-bit ticks so normal operation never re-arms it. */
+static u64 r1_io_ready;
+
+void r1_resume_start(void)
+{
+	r1_io_ready = get_jiffies_64() + 2 * HZ;
+}
+
+unsigned long r1_defer_left(enum r1_trace_group group)
+{
+	u64 now = get_jiffies_64();
+
+	if (now >= r1_io_ready || !r1_defer_enabled(group))
+		return 0;
+	return r1_io_ready - now;
+}
+EXPORT_SYMBOL_GPL(r1_defer_left);
+#endif
+
 /* Only sample with DDR accessible, outside the copied TCSM routines. */
-#if defined(CONFIG_PM) && defined(CONFIG_DT_HIBY_R1) && IS_BUILTIN(CONFIG_PSTORE_RAM) && defined(CONFIG_PSTORE_CONSOLE)
+#if defined(CONFIG_SONIX_RESUME_DEBUG)
+static int __init r1_capture_reset(void)
+{
+	r1_boot_rsr = cpm_inl(CPM_RSR);
+	return 0;
+}
+early_initcall(r1_capture_reset);
+
 void r1_clock_trace(const char *stage)
 {
 	r1_pm_trace("clock %s cpccr=%08x cpcsr=%08x", stage,
 		    (u32)cpm_inl(CPM_CPCCR), (u32)cpm_inl(CPM_CPCSR));
+	r1_pm_trace("reset %s rsr=%08x", stage, (u32)cpm_inl(CPM_RSR));
 	r1_pm_trace("pll %s apll=%08x mpll=%08x", stage,
 		    (u32)cpm_inl(CPM_CPAPCR), (u32)cpm_inl(CPM_CPMPCR));
 }

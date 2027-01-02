@@ -5,6 +5,7 @@
  * 2) platform_data being correctly configured
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
@@ -94,6 +95,7 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
 	int brightness = backlight_get_brightness(bl);
 	struct pwm_state state;
 
+	r1_event(R1_PANEL, "backlight brightness=%d", brightness);
 	if (pb->notify)
 		brightness = pb->notify(pb->dev, brightness);
 
@@ -101,7 +103,7 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
 		pwm_get_state(pb->pwm, &state);
 		state.duty_cycle = compute_duty_cycle(pb, brightness, &state);
 		state.enabled = true;
-		pwm_apply_might_sleep(pb->pwm, &state);
+		r1_display_call(R1_PANEL, "backlight pwm", pwm_apply_might_sleep(pb->pwm, &state));
 
 		pwm_backlight_power_on(pb);
 	} else {
@@ -118,7 +120,7 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
 		 * inactive output.
 		 */
 		state.enabled = !pb->power_supply && !pb->enable_gpio;
-		pwm_apply_might_sleep(pb->pwm, &state);
+		r1_display_call(R1_PANEL, "backlight pwm", pwm_apply_might_sleep(pb->pwm, &state));
 	}
 
 	if (pb->notify_after)

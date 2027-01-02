@@ -6,6 +6,7 @@
  * (NOTE: these are not related to SCHED_IDLE batch scheduled
  *        tasks which are handled in sched/fair.c )
  */
+#include <linux/r1_resume_trace.h>
 #include <linux/cpuidle.h>
 #include <linux/suspend.h>
 #include <linux/livepatch.h>
@@ -58,17 +59,19 @@ static noinline int __cpuidle cpu_idle_poll(void)
 {
 	instrumentation_begin();
 	trace_cpu_idle(0, smp_processor_id());
+	r1_event(3, "+ poll tick_off=%d", tick_nohz_tick_stopped());
 	stop_critical_timings();
 	ct_cpuidle_enter();
 
 	raw_local_irq_enable();
 	while (!tif_need_resched() &&
-	       (cpu_idle_force_poll || tick_check_broadcast_expired()))
+	       (cpu_idle_force_poll || tick_check_broadcast_expired() || r1_display_mode() == 1))
 		cpu_relax();
 	raw_local_irq_disable();
 
 	ct_cpuidle_exit();
 	start_critical_timings();
+	r1_event(3, "- poll resched=%d", !!need_resched());
 	trace_cpu_idle(PWR_EVENT_EXIT, smp_processor_id());
 	local_irq_enable();
 	instrumentation_end();
@@ -115,6 +118,7 @@ void __cpuidle default_idle_call(void)
 	instrumentation_begin();
 	if (!current_clr_polling_and_test()) {
 		cond_tick_broadcast_enter();
+		r1_trace_idle(true);
 		trace_cpu_idle(1, smp_processor_id());
 		stop_critical_timings();
 
@@ -124,6 +128,7 @@ void __cpuidle default_idle_call(void)
 
 		start_critical_timings();
 		trace_cpu_idle(PWR_EVENT_EXIT, smp_processor_id());
+		r1_trace_idle(false);
 		cond_tick_broadcast_exit();
 	}
 	local_irq_enable();
@@ -194,7 +199,10 @@ static void cpuidle_idle_call(bool stop_tick)
 	}
 
 	if (cpuidle_not_available(drv, dev)) {
-		idle_call_stop_or_retain_tick(stop_tick);
+		if (r1_display_mode() == 2)
+			tick_nohz_idle_restart_tick();
+		else
+			idle_call_stop_or_retain_tick(stop_tick);
 
 		default_idle_call();
 		goto exit_idle;
@@ -348,7 +356,7 @@ static void do_idle(void)
 		 * broadcast device expired for us, we don't want to go deep
 		 * idle as we know that the IPI is going to arrive right away.
 		 */
-		if (cpu_idle_force_poll || tick_check_broadcast_expired()) {
+		if (cpu_idle_force_poll || tick_check_broadcast_expired() || r1_display_mode() == 1) {
 			tick_nohz_idle_restart_tick();
 			cpu_idle_poll();
 		} else {

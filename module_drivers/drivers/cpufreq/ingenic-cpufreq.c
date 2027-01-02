@@ -241,6 +241,7 @@ static int ingenic_cpufreq_target(struct cpufreq_policy *policy, unsigned int in
 	policy->clk = clk_cpu_l2c;
 
 	freq_now = clk_get_rate(clk_cpu_l2c);
+	r1_event(7, "cpu old=%lu target=%lu actual=%lu", (unsigned long)freq_old, (unsigned long)freq_new, (unsigned long)freq_now);
 	if (freq_now != freq_new)
 		dev_warn(ingenic_cpufreq->dev, "%lu -> %lu kHz gave %lu kHz\n",
 			 freq_old / 1000, freq_new / 1000, freq_now / 1000);

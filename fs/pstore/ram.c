@@ -453,28 +453,13 @@ static struct ramoops_context oops_cxt = {
 	},
 };
 
-#if defined(CONFIG_PM) && defined(CONFIG_DT_HIBY_R1) && IS_BUILTIN(CONFIG_PSTORE_RAM) && defined(CONFIG_PSTORE_CONSOLE)
-/* Bypass printk: the console is suspended during the critical interval. */
-static bool resume_detail;
-module_param(resume_detail, bool, 0644);
-
-void notrace r1_pm_trace(const char *fmt, ...)
-{
-	static atomic_t seq = ATOMIC_INIT(0);
-	struct persistent_ram_zone *zone = READ_ONCE(oops_cxt.cprz);
-	char buf[128];
-	va_list ap;
-	int len;
-
-	if (!zone || (*fmt == '+' && !READ_ONCE(resume_detail)))
-		return;
-	len = scnprintf(buf, sizeof(buf), "\nR1PM %d ", atomic_inc_return(&seq));
-	va_start(ap, fmt);
-	len += vscnprintf(buf + len, sizeof(buf) - len - 1, fmt, ap);
-	va_end(ap);
-	buf[len++] = '\n';
-	persistent_ram_write(zone, buf, len);
-}
+#if defined(CONFIG_SONIX_RESUME_DEBUG)
+#include <linux/math64.h>
+#include <linux/sched/signal.h>
+#include <linux/timekeeping.h>
+#include <linux/tick.h>
+#include <linux/workqueue.h>
+#include "r1_trace.inc"
 #endif
 
 static void ramoops_free_przs(struct ramoops_context *cxt)
@@ -716,6 +701,12 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 	parse_u32("console-size", pdata->console_size, 0);
 	parse_u32("ftrace-size", pdata->ftrace_size, 0);
 	parse_u32("pmsg-size", pdata->pmsg_size, 0);
+#ifdef CONFIG_SONIX_RESUME_DEBUG
+	/* R1 has 256 KiB. Keep console size, trade one panic slot for pmsg. */
+	if (!pdata->pmsg_size && pdata->record_size == 0x10000 &&
+	    pdata->console_size == 0x20000)
+		pdata->pmsg_size = 0x10000;
+#endif
 	parse_u32("ecc-size", pdata->ecc_info.ecc_size, 0);
 	parse_u32("flags", pdata->flags, 0);
 	parse_u32("max-reason", pdata->max_reason, pdata->max_reason);

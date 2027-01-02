@@ -11,6 +11,7 @@
  * published by the Free Software Foundation.
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
@@ -973,12 +974,15 @@ static int ingenicfb_blank(int blank_mode, struct fb_info *info)
 	 * the controller after it, so nothing lit sees the scan-out stop.
 	 * Called on a repeated blank too; the panel keeps its own state.
 	 */
+	r1_event(R1_DPU, "display blank=%d previous=%d hook=%d",
+		 blank_mode, !!fbdev->dctrl.blank, panel_hook);
 	if (off && panel_hook)
 		panel->ops->blank(panel, blank_mode);
 
 	if (off != !!fbdev->dctrl.blank)
 		ret = off ? ingenicfb_do_suspend(fbdev) : ingenicfb_do_resume(fbdev);
 
+	r1_event(R1_DPU, "display controller rc=%d", ret);
 	if (!off && !ret && panel_hook)
 		panel->ops->blank(panel, blank_mode);
 

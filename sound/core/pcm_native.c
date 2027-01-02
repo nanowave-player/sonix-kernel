@@ -4,6 +4,7 @@
  *  Copyright (c) by Jaroslav Kysela <perex@perex.cz>
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/compat.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -1458,11 +1459,13 @@ static int snd_pcm_action(const struct action_ops *ops,
 	struct snd_pcm_group *group;
 	int res;
 
+	r1_event(6, "+ pcm %d", (int)state);
 	group = snd_pcm_stream_group_ref(substream);
 	if (group)
 		res = snd_pcm_action_group(ops, substream, state, true);
 	else
 		res = snd_pcm_action_single(ops, substream, state);
+	r1_event(6, "- pcm %d rc=%d", (int)state, res);
 	snd_pcm_group_unref(group, substream);
 	return res;
 }

@@ -3,6 +3,7 @@
  *  Kernel internal schedule timeout and sleeping functions
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/timer.h>
@@ -24,6 +25,7 @@ static void process_timeout(struct timer_list *t)
 {
 	struct process_timer *timeout = timer_container_of(timeout, t, timer);
 
+	r1_sleep_trace("expire", timeout->task->pid, t->expires);
 	wake_up_process(timeout->task);
 }
 
@@ -95,9 +97,12 @@ signed long __sched schedule_timeout(signed long timeout)
 	timer.task = current;
 	timer_setup_on_stack(&timer.timer, process_timeout, 0);
 	timer.timer.expires = expire;
+	r1_sleep_trace("arm", current->pid, expire);
 	add_timer(&timer.timer);
 	schedule();
+	r1_sleep_trace("rescheduled", current->pid, expire);
 	timer_delete_sync(&timer.timer);
+	r1_sleep_trace("done", current->pid, expire);
 
 	/* Remove the timer from the object tracker */
 	timer_destroy_on_stack(&timer.timer);

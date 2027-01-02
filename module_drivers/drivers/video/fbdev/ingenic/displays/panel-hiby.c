@@ -27,6 +27,7 @@
  * without them the panel runs on whatever the boot loader left on.
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/fb.h>
@@ -228,7 +229,9 @@ static void lg35583_init(struct hiby_panel *p)
 		const struct lg_write *w = &lg35583_init_seq[i];
 
 		if (!w->reg) {
+			r1_event(R1_PANEL, "+ panel delay ms=%d", w->val);
 			msleep(w->val);
+			r1_event(R1_PANEL, "- panel delay");
 			continue;
 		}
 		lg_writecomm(p, w->reg);
@@ -381,9 +384,11 @@ static void send9(struct hiby_panel *p, const u16 *seq, int n)
 	int i;
 
 	for (i = 0; i < n; i++) {
-		if (seq[i] & 0x8000)
+		if (seq[i] & 0x8000) {
+			r1_event(R1_PANEL, "+ panel delay ms=%d", seq[i] & 0x7fff);
 			msleep(seq[i] & 0x7fff);
-		else
+			r1_event(R1_PANEL, "- panel delay");
+		} else
 			spi_write9(p, seq[i]);
 	}
 }
@@ -396,7 +401,9 @@ static int supply_set(struct hiby_panel *p, struct regulator *reg, bool on)
 
 	if (!reg)
 		return 0;
+	r1_event(R1_PANEL, "+ rail %s on=%d", reg == p->vccio ? "vccio" : "vcc", on);
 	ret = on ? regulator_enable(reg) : regulator_disable(reg);
+	r1_event(R1_PANEL, "- rail %s rc=%d", reg == p->vccio ? "vccio" : "vcc", ret);
 	if (ret)
 		dev_err(p->dev, "supply %s: %d\n", on ? "on" : "off", ret);
 	return ret;
@@ -405,7 +412,7 @@ static int supply_set(struct hiby_panel *p, struct regulator *reg, bool on)
 static void pins_select(struct hiby_panel *p, struct pinctrl_state *state)
 {
 	if (!IS_ERR_OR_NULL(p->pinctrl) && !IS_ERR_OR_NULL(state))
-		pinctrl_select_state(p->pinctrl, state);
+		r1_display_call(R1_PANEL, "panel pinctrl", pinctrl_select_state(p->pinctrl, state));
 }
 
 /* Reset pulse: high 50 ms (R3 Pro II: 5), low 50 ms, high, 50 ms (30) */
@@ -414,11 +421,15 @@ static void panel_reset(struct hiby_panel *p)
 	bool r1 = p->model == PANEL_R1;
 
 	gpiod_set_value(p->reset, 1);
+	r1_event(R1_PANEL, "panel reset high");
 	msleep(r1 ? 50 : 5);
 	gpiod_set_value(p->reset, 0);
+	r1_event(R1_PANEL, "panel reset low");
 	msleep(50);
 	gpiod_set_value(p->reset, 1);
+	r1_event(R1_PANEL, "panel reset released");
 	msleep(r1 ? 50 : 30);
+	r1_event(R1_PANEL, "panel reset done");
 }
 
 static void spi_lines_low(struct hiby_panel *p)
@@ -447,7 +458,9 @@ static int lg35583_supplies_off(struct hiby_panel *p)
 	for (tries = 0; tries < 3; tries++) {
 		if (tries)
 			usleep_range(1000, 2000);
+		r1_event(R1_PANEL, "+ rail pair off");
 		ret = axp2101_disable_bldo_pair(p->vcc, p->vccio);
+		r1_event(R1_PANEL, "- rail pair rc=%d", ret);
 		if (!ret)
 			break;
 	}
@@ -490,7 +503,9 @@ static int lg35583_power_on(struct hiby_panel *p)
 	usleep_range(1000, 2000);
 	panel_reset(p);
 
+	r1_event(R1_PANEL, "+ panel SPI LG35583");
 	lg35583_init(p);
+	r1_event(R1_PANEL, "- panel SPI LG35583");
 	pins_select(p, p->pins_default);
 	return 0;
 }
@@ -532,7 +547,9 @@ static int st7701s_power_on(struct hiby_panel *p)
 		msleep(120);
 		spi_write9(p, CMD(0x29));
 	} else {
+		r1_event(R1_PANEL, "+ panel SPI ST7701S");
 		send9(p, r1_st7701s_init_seq, ARRAY_SIZE(r1_st7701s_init_seq));
+		r1_event(R1_PANEL, "- panel SPI ST7701S");
 	}
 	pins_select(p, p->pins_default);
 	return 0;
@@ -621,20 +638,25 @@ static int panel_power(struct hiby_panel *p, int power, bool may_sleep)
 
 	may_sleep = may_sleep && p->model == PANEL_R1;
 
+	r1_event(R1_PANEL, "+ panel lock target=%d", power);
 	mutex_lock(&p->lock);
+	r1_event(R1_PANEL, "- panel lock old=%d asleep=%d st7701s=%d",
+		 p->power, p->asleep, p->st7701s);
 	if (POWER_IS_ON(power) && p->shut_down) {
 		ret = -ESHUTDOWN;
 	} else if (POWER_IS_ON(power) && !POWER_IS_ON(p->power)) {
 		if (p->asleep) {
+			r1_event(R1_PANEL, "+ panel sleep_out");
 			r1_wake(p);
+			r1_event(R1_PANEL, "- panel sleep_out");
 			p->asleep = false;
 		} else {
 			ret = hiby_panel_power_on(p);
 		}
 		if (!ret)
-			backlight_enable(p->backlight);
+			r1_display_call(R1_PANEL, "backlight enable", backlight_enable(p->backlight));
 	} else if (!POWER_IS_ON(power) && POWER_IS_ON(p->power)) {
-		backlight_disable(p->backlight);
+		r1_display_call(R1_PANEL, "backlight disable", backlight_disable(p->backlight));
 		if (may_sleep) {
 			r1_sleep(p);
 			p->asleep = true;
@@ -649,6 +671,7 @@ static int panel_power(struct hiby_panel *p, int power, bool may_sleep)
 	if (!ret)
 		p->power = power;
 	mutex_unlock(&p->lock);
+	r1_event(R1_PANEL, "panel done rc=%d", ret);
 	return ret;
 }
 

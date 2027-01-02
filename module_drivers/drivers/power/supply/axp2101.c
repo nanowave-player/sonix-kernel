@@ -94,6 +94,7 @@
 // writable properties, the regulators' consumers) and by the hold. Nothing
 // is written at shutdown.
 
+#include <linux/r1_resume_trace.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
@@ -1868,6 +1869,25 @@ static void axp2101_shutdown(struct i2c_client *client)
 	cancel_delayed_work_sync(&axp->work);
 }
 
+#ifdef CONFIG_SONIX_RESUME_DEBUG
+/* Read enable masks only. These are control bits, not measured voltages. */
+static void axp_resume_rails(struct axp2101 *axp, const char *phase)
+{
+	u8 dc[2], ldo;
+
+	if (!r1_trace_detail())
+		return;
+	if (axp_read(axp, AXP_DCDC_EN, dc, sizeof(dc)) ||
+	    axp_read(axp, AXP_LDO_EN0, &ldo, 1)) {
+		r1_pm_trace("+ rails %s read failed", phase);
+		return;
+	}
+	r1_pm_trace("+ rails %s dc=%02x pwm=%02x ldo=%02x touch=%d vcc=%d vccio=%d",
+		    phase, dc[0], dc[1], ldo, !!(ldo & BIT(1)),
+		    !!(ldo & BIT(4)), !!(ldo & BIT(5)));
+}
+#endif
+
 // DCDC3 leaves forced PWM for the suspend.
 static int axp2101_suspend(struct device *dev)
 {
@@ -1878,6 +1898,9 @@ static int axp2101_suspend(struct device *dev)
 		axp2101_dcdc3_write(axp, false);
 	mutex_unlock(&axp->lock);
 	cancel_delayed_work_sync(&axp->work);
+#ifdef CONFIG_SONIX_RESUME_DEBUG
+	axp_resume_rails(axp, "suspend");
+#endif
 	return 0;
 }
 
@@ -1886,10 +1909,26 @@ static int axp2101_resume(struct device *dev)
 	struct axp2101 *axp = dev_get_drvdata(dev);
 	struct i2c_client *client = to_i2c_client(dev);
 
+	if (r1_trace_detail()) {
+		u8 status[2], vb[2], power;
+
+		r1_event(0, "pmic read begin");
+		if (!axp_read(axp, AXP_STATUS1, status, 2) &&
+		    !axp_read(axp, AXP_VBAT_H, vb, 2) &&
+		    !axp_read(axp, AXP_PWRON_STATUS, &power, 1))
+			r1_event(0, "pmic status=%02x/%02x vbat_mv=%u power_on=%02x",
+				 status[0], status[1], ((vb[0] & 0x3f) << 8) | vb[1], power);
+		else
+			r1_event(0, "pmic read failed");
+	}
+
 	// A status the interrupt could not clear keeps the pin low: no edge.
 	if (client->irq > 0)
 		axp2101_setup_irq(axp);
 	axp2101_set_dcdc3_mode(axp);
+#ifdef CONFIG_SONIX_RESUME_DEBUG
+	axp_resume_rails(axp, "resume");
+#endif
 	queue_delayed_work(system_freezable_wq, &axp->work, msecs_to_jiffies(POLL_MS));
 	return 0;
 }

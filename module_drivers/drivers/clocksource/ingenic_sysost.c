@@ -14,6 +14,7 @@
 
 /* #define DEBUG */
 /* #define VERBOSE_DEBUG */
+#include <linux/r1_resume_trace.h>
 #include <linux/types.h>
 #include <linux/interrupt.h>
 #include <linux/err.h>
@@ -208,6 +209,7 @@ static int ingenic_set_next_event(unsigned long evt, struct clock_event_device *
 	ost_writel(evt_dev->iobase + OST_TCR, TCR_OSTCLR1);
 	ost_writel(evt_dev->iobase + OST_TESR, TESR_OSTEN1);
 	ost_writel(evt_dev->iobase + OST_TMR, ~TMR_OSTM);
+	r1_ost_trace(0, evt);
 	return 0;
 }
 
@@ -222,7 +224,9 @@ static irqreturn_t ingenic_timer_interrupt(int irq, void *dev_id)
 		ost_writel(evt_dev->iobase + OST_TECR, TESR_OSTEN1);
 	}
 
+	r1_ost_trace(1, 0);
 	evt_dev->clkevt.event_handler(&evt_dev->clkevt);
+	r1_ost_trace(2, 0);
 	return IRQ_HANDLED;
 }
 

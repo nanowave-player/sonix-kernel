@@ -11,6 +11,7 @@
  * for more details.
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/console.h>
 #include <linux/export.h>
 #include <linux/fb.h>
@@ -409,17 +410,28 @@ int fb_blank(struct fb_info *info, int blank)
 
 	info->blank = blank;
 
+	if (blank == FB_BLANK_UNBLANK)
+		r1_trace_display();
+	r1_event(6, "+ display %d", blank);
 	ret = info->fbops->fb_blank(blank, info);
+	r1_event(6, "- display %d rc=%d", blank, ret);
 	if (ret)
 		goto err;
 
+	r1_event(R1_DPU, "display notify backlight");
 	fb_bl_notify_blank(info, old_blank);
+	r1_event(R1_DPU, "display notify lcd");
 	fb_lcd_notify_blank(info);
 	fb_ledtrig_backlight_notify_blank(info);
+	r1_event(R1_DPU, "display notify done");
+	if (blank == FB_BLANK_UNBLANK)
+		r1_trace_display_end();
 
 	return 0;
 
 err:
+	if (blank == FB_BLANK_UNBLANK)
+		r1_trace_display_end();
 	info->blank = old_blank;
 	return ret;
 }

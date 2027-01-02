@@ -7,6 +7,7 @@
  *  Copyright (C) 2005-2008 Pierre Ossman, All Rights Reserved.
  *  MMCv4 support Copyright (C) 2006 Philip Langdale, All Rights Reserved.
  */
+#include <linux/r1_resume_trace.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -160,6 +161,7 @@ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
 
 	mmc_complete_cmd(mrq);
 
+	r1_event(4, "- mmc %d cmd=%u rc=%d data=%d", host->index, cmd->opcode, err, mrq->data ? mrq->data->error : 0);
 	trace_mmc_request_done(host, mrq);
 
 	/*
@@ -254,6 +256,7 @@ static void __mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 		reinit_completion(&mrq->cmd_completion);
 	}
 
+	r1_event(4, "+ mmc %d cmd=%u", host->index, mrq->cmd->opcode);
 	trace_mmc_request_start(host, mrq);
 
 	if (host->cqe_on)

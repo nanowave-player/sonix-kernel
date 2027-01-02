@@ -12,6 +12,7 @@
 
 #define pr_fmt(fmt) "i2c-core: " fmt
 
+#include <linux/r1_resume_trace.h>
 #include <dt-bindings/i2c/i2c.h>
 #include <linux/acpi.h>
 #include <linux/clk/clk-conf.h>
@@ -2285,6 +2286,7 @@ int __i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 				trace_i2c_write(adap, &msgs[i], i);
 	}
 
+	r1_event(5, "+ i2c %d addr=%x", adap->nr, msgs[0].addr);
 	/* Retry automatically on arbitration loss */
 	orig_jiffies = jiffies;
 	for (ret = 0, try = 0; try <= adap->retries; try++) {
@@ -2299,6 +2301,7 @@ int __i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 			break;
 	}
 
+	r1_event(5, "- i2c %d addr=%x rc=%d", adap->nr, msgs[0].addr, ret);
 	if (static_branch_unlikely(&i2c_trace_msg_key)) {
 		int i;
 		for (i = 0; i < ret; i++)

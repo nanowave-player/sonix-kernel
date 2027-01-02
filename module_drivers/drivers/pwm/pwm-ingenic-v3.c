@@ -21,6 +21,7 @@
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -536,9 +537,11 @@ static int ingenic_pwm_config(struct pwm_chip *chip, struct pwm_device *pwm,
 			    ingenic_chan->en_status) {
 				pwm_disable_hw(ingenic_pwm, channel);
 			} else {
+				r1_event(R1_PWM, "+ pwm busy ch=%d", channel);
 				pwm_update(ingenic_pwm, channel);
 				while (pwm_busy(ingenic_pwm, channel))
 					;
+				r1_event(R1_PWM, "- pwm busy ch=%d", channel);
 			}
 		}
 
@@ -709,6 +712,7 @@ static int r1_pwm_wake(struct ingenic_pwm_chip *priv)
 	if (!priv->clocks_gated)
 		return 0;
 
+	r1_event(R1_PWM, "+ pwm clocks");
 	ret = clk_enable(priv->clk_pwm);
 	if (ret)
 		return ret;
@@ -718,6 +722,7 @@ static int r1_pwm_wake(struct ingenic_pwm_chip *priv)
 		return ret;
 	}
 	WRITE_ONCE(priv->clocks_gated, false);
+	r1_event(R1_PWM, "- pwm clocks");
 	return 0;
 }
 
@@ -745,10 +750,13 @@ static void r1_pwm_gate_idle(struct ingenic_pwm_chip *priv)
 		return;
 
 	/* The shared IRQ handler must not access the gated registers. */
+	r1_event(R1_PWM, "+ pwm gate irq=%d", priv->irq);
 	WRITE_ONCE(priv->clocks_gated, true);
 	synchronize_irq(priv->irq);
+	r1_event(R1_PWM, "pwm irq synced");
 	clk_disable(priv->clk_gate);
 	clk_disable(priv->clk_pwm);
+	r1_event(R1_PWM, "- pwm gate");
 }
 
 static int ingenic_pwm_apply_state(struct pwm_chip *chip, struct pwm_device *pwm,
@@ -788,11 +796,18 @@ static int ingenic_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	struct ingenic_pwm_chip *priv = to_ingenic_chip(chip);
 	int ret;
 
+	r1_event(R1_PWM, "+ pwm apply ch=%u enabled=%d duty_ns=%llu gated=%d",
+		 pwm->hwpwm, state->enabled, (unsigned long long)state->duty_cycle,
+		 priv->clocks_gated);
 	ret = r1_pwm_wake(priv);
-	if (ret)
+	if (ret) {
+		r1_event(R1_PWM, "pwm wake rc=%d", ret);
 		return ret;
+	}
 	ret = ingenic_pwm_apply_state(chip, pwm, state);
 	r1_pwm_gate_idle(priv);
+	r1_event(R1_PWM, "- pwm apply ch=%u rc=%d gated=%d",
+		 pwm->hwpwm, ret, priv->clocks_gated);
 	return ret;
 }
 
@@ -1604,6 +1619,7 @@ static int ingenic_pwm_resume(struct device *dev)
 	struct ingenic_pwm_chip *chip = dev_get_drvdata(dev);
 	unsigned int chan;
 
+	r1_event(R1_PWM, "pwm resume gated=%d", chip->clocks_gated);
 	/*
 	 * Inverter setting must be preserved across suspend/resume
 	 * as nobody really seems to configure it more than once.

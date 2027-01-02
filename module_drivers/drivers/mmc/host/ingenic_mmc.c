@@ -11,6 +11,8 @@
  * published by the Free Software Foundation.
  */
 
+#include <linux/r1_resume_trace.h>
+#include <linux/delay.h>
 #include <linux/platform_device.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/card.h>
@@ -23,7 +25,6 @@
 #include <linux/gpio.h>
 #include <linux/clk.h>
 #include <linux/regulator/consumer.h>
-#include <asm-generic/delay.h>
 
 #include <linux/init.h>
 #include <linux/slab.h>
@@ -436,6 +437,8 @@ start:
 	imask = msc_readl(host, IMASK);
 	pending = iflg & ~imask;
 	status = msc_readl(host, STAT);
+	if (host->index == 1)
+		r1_event(R1_SD, "sd irq pending=%08x stat=%08x", pending, status);
 	dev_dbg(host->dev, "%s: iflg-0x%08X imask-0x%08X status-0x%08X\n",
 		__func__, iflg, imask, status);
 
@@ -913,6 +916,8 @@ static void ingenic_mmc_request_timeout(struct timer_list *t)
 		timer_container_of(host, t, request_timer);
 	unsigned int status = msc_readl(host, STAT);
 
+	if (host->index == 1)
+		r1_event(R1_SD, "sd timeout state=%d stat=%08x", host->state, status);
 	if (host->timeout_cnt++ < (3000 / TIMEOUT_PERIOD)) {
 		dev_warn(host->dev,
 			 "timeout %dms op:%d %s sz:%d state:%d STAT:0x%08X DMALEN:0x%08X blks:%d/%d clk:%s\n",
@@ -1162,7 +1167,8 @@ static inline void ingenic_mmc_power_on(struct ingenic_mmc_host *host,
 	dev_vdbg(host->dev, "power_on\n");
 
 	if (!IS_ERR(mmc->supply.vmmc))
-		mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, vdd);
+		r1_display_call(R1_SD, "sd vmmc on",
+				mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, vdd));
 	else if (host->pdata->gpio && host->pdata->gpio->pwr)
 		set_pin_status(host->pdata->gpio->pwr, 1);
 }
@@ -1174,7 +1180,8 @@ static inline void ingenic_mmc_power_off(struct ingenic_mmc_host *host)
 	dev_vdbg(host->dev, "power_off\n");
 
 	if (!IS_ERR(mmc->supply.vmmc))
-		mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
+		r1_display_call(R1_SD, "sd vmmc off",
+				mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0));
 	else if (host->pdata->gpio && host->pdata->gpio->pwr)
 		set_pin_status(host->pdata->gpio->pwr, 0);
 }
@@ -1212,6 +1219,20 @@ static void ingenic_mmc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct ingenic_mmc_host *host = mmc_priv(mmc);
 
+#if defined(CONFIG_DT_HIBY_R1) && defined(CONFIG_SUSPEND)
+	/* set_ios may sleep. Hold only the cold power-up of the removable
+	 * slot, before starting card initialization. No I/O is discarded,
+	 * no active bus is switched off, and MSC0 (Wi-Fi) is untouched. */
+	if (host->index == 1 && ios->power_mode == MMC_POWER_UP) {
+		unsigned long delay = r1_defer_left(R1_SD);
+
+		if (delay) {
+			r1_event(R1_SD, "sd deferred ms=%u", jiffies_to_msecs(delay));
+			msleep(jiffies_to_msecs(delay));
+			r1_event(R1_SD, "sd released");
+		}
+	}
+#endif
 	/* Restore the probe reference before touching the controller. The
 	 * WLAN driver's manual-detect and reset references are independent.
 	 */
@@ -1843,6 +1864,9 @@ static int mmc_ingenic_resume(struct device *dev)
 
 	if (!host->base_clock_off)
 		ingenic_mmc_clk_onoff(host, 1);
+	if (host->index == 1)
+		r1_event(R1_SD, "sd host resumed power_mode=%u gated=%d",
+			 host->mmc->ios.power_mode, host->base_clock_off);
 	/* if (host->mmc->card && host->mmc->card->type != MMC_TYPE_SDIO) { */
 	/*  ret = mmc_resume_host(host->mmc); */
 	/* } */

@@ -10,6 +10,7 @@
 //
 // Built on ledtrig-heartbeat.c, Copyright (C) 2006 Atsushi Nemoto.
 
+#include <linux/r1_resume_trace.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/leds.h>
@@ -63,6 +64,7 @@ static void led_breathing_function(struct timer_list *t)
 	if (!delay_ms)
 		delay_ms = 100;
 
+	r1_event(R1_LED, "led %.16s breathing brightness=%lu", led_cdev->name, brightness);
 	led_set_brightness(led_cdev, brightness);
 	mod_timer(&data->timer, jiffies + msecs_to_jiffies(delay_ms));
 }
@@ -124,6 +126,7 @@ static int breathing_trig_activate(struct led_classdev *led_cdev)
 {
 	struct breathing_trig_data *data;
 
+	r1_event(R1_LED, "led %.16s activate", led_cdev->name);
 	data = kzalloc(sizeof(*data), GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
@@ -140,6 +143,7 @@ static void breathing_trig_deactivate(struct led_classdev *led_cdev)
 {
 	struct breathing_trig_data *data = led_get_trigger_data(led_cdev);
 
+	r1_event(R1_LED, "led %.16s deactivate", led_cdev->name);
 	timer_shutdown_sync(&data->timer);
 	kfree(data);
 }

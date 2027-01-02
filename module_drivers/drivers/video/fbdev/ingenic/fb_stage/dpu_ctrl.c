@@ -1,3 +1,4 @@
+#include <linux/r1_resume_trace.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
@@ -2554,8 +2555,8 @@ int dpu_ctrl_suspend(struct dpu_ctrl *dctrl)
 
 int dpu_ctrl_resume(struct dpu_ctrl *dctrl)
 {
-	clk_prepare_enable(dctrl->pclk);
-	clk_prepare_enable(dctrl->clk);
+	r1_display_call(R1_DPU, "dpu pclk", clk_prepare_enable(dctrl->pclk));
+	r1_display_call(R1_DPU, "dpu clk", clk_prepare_enable(dctrl->clk));
 
 	/*!! dpu must not enabled before dsi UNBLANK.*/
 	if ((dctrl->panel->lcd_type == LCD_TYPE_MIPI_SLCD ||
@@ -2565,18 +2566,18 @@ int dpu_ctrl_resume(struct dpu_ctrl *dctrl)
 						       FB_BLANK_UNBLANK);
 	}
 
-	dpu_ctrl_rdma_stop(dctrl, QCK_STOP);
-	dpu_ctrl_comp_stop(dctrl, QCK_STOP);
+	r1_display_call(R1_DPU, "dpu rdma_stop", dpu_ctrl_rdma_stop(dctrl, QCK_STOP));
+	r1_display_call(R1_DPU, "dpu comp_stop", dpu_ctrl_comp_stop(dctrl, QCK_STOP));
 
 	//TODO: lock??
-	dpu_ctrl_setup(dctrl);
+	r1_display_call(R1_DPU, "dpu setup", dpu_ctrl_setup(dctrl));
 
 	if (dctrl->chan == DATA_CH_RDMA) {
-		dpu_ctrl_rdma_setup(dctrl, &dctrl->rdma_info);
-		dpu_ctrl_rdma_start(dctrl);
+		r1_display_call(R1_DPU, "dpu rdma_setup", dpu_ctrl_rdma_setup(dctrl, &dctrl->rdma_info));
+		r1_display_call(R1_DPU, "dpu rdma_start", dpu_ctrl_rdma_start(dctrl));
 	} else {
-		dpu_ctrl_comp_setup(dctrl, &dctrl->comp_info);
-		dpu_ctrl_comp_start(dctrl, 0);
+		r1_display_call(R1_DPU, "dpu comp_setup", dpu_ctrl_comp_setup(dctrl, &dctrl->comp_info));
+		r1_display_call(R1_DPU, "dpu comp_start", dpu_ctrl_comp_start(dctrl, 0));
 	}
 
 	return 0;

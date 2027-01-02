@@ -8,6 +8,7 @@
  *
  */
 
+#include <linux/r1_resume_trace.h>
 #include <linux/irq.h>
 #include <linux/random.h>
 #include <linux/sched.h>
@@ -198,6 +199,7 @@ irqreturn_t __handle_irq_event_percpu(struct irq_desc *desc)
 		    !(action->flags & (IRQF_NO_THREAD | IRQF_PERCPU | IRQF_ONESHOT)))
 			lockdep_hardirq_threaded();
 
+		r1_event(1, "+ irq %u %.24s", irq, action->name ?: "?");
 		trace_irq_handler_entry(irq, action);
 
 		if (static_branch_unlikely(&irqhandler_duration_check_enabled)) {
@@ -210,6 +212,7 @@ irqreturn_t __handle_irq_event_percpu(struct irq_desc *desc)
 		}
 
 		trace_irq_handler_exit(irq, action, res);
+		r1_event(1, "- irq %u rc=%d", irq, res);
 
 		if (WARN_ONCE(!irqs_disabled(),"irq %u handler %pS enabled interrupts\n",
 			      irq, action->handler))

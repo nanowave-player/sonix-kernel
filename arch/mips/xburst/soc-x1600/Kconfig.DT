@@ -41,3 +41,12 @@ config DT_X1600_MODULE_BASE_DTS_FILE
     help
         the dts file location is "arch/mips/boot/dts/ingenic/"
 
+
+config SONIX_RESUME_DEBUG
+	bool "Sonix R1 persistent resume diagnostics"
+	depends on DT_HIBY_R1 && PM && PSTORE_RAM=y && PSTORE_CONSOLE
+	select PSTORE_PMSG
+	select STACKTRACE
+	help
+	  Keep a bounded wake trace in ramoops. Reserve one of the two
+	  panic slots for player messages. For diagnostic images only.
