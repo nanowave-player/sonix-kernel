@@ -459,6 +459,15 @@ static void ingenic_pcm_quiet_work(struct work_struct *work)
 	int ret, i;
 
 	if (prtd->quiet_len) {
+		/* Skip early polls, accounting for time already spent queued.
+		 * Leave the last millisecond to the DMA position check. */
+		if (IS_ENABLED(CONFIG_DT_HIBY_R1) && !prtd->quiet_no_residue) {
+			s64 elapsed = ktime_us_delta(ktime_get(), prtd->quiet_t0);
+			int first_us = (QUIET_LEAD_MS + QUIET_FADE_MS - 1) * 1000;
+
+			if (elapsed >= 0 && elapsed < first_us - 1000)
+				usleep_range(first_us - elapsed, first_us - elapsed + 100);
+		}
 		for (;;) {
 			if (prtd->quiet_no_residue) {
 				/* nothing to read the position from: the whole wait */

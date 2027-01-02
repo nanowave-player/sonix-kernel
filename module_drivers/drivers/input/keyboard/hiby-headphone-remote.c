@@ -90,7 +90,8 @@
 // poll-interval, which debounces and times it: a first press is reported up to
 // this much later, and one shorter than this can be missed (a click is some
 // 80 ms or more). The clicks that follow are read at poll-interval.
-#define EARPODS_QUIET_POLL_MS	40
+// On R1, share the 100/200 ms key and jack polling grid.
+#define EARPODS_QUIET_POLL_MS	(IS_ENABLED(CONFIG_DT_HIBY_R1) ? 50 : 40)
 #define EARPODS_QUIET_AFTER_MS	2000
 #define EARPODS_START_DELAY	msecs_to_jiffies(500)	// from "on" or resume to the first poll
 #define EARPODS_DEBOUNCE_MAX	5
